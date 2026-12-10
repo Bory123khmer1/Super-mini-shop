@@ -818,28 +818,8 @@ async function startServer() {
   });
 
   // =========================================================================
-  // 2. SHOP OWNER AUTHENTICATION & AUTO-SETUP ENDPOINTS
+  // 2. SHOP OWNER AUTHENTICATION & ONE-TIME TELEGRAM AUTO-SETUP ENDPOINTS
   // =========================================================================
-  app.get('/api/owner/auth/directory', (_req, res) => {
-    const entries = db.profiles
-      .filter((p) => p.role === 'shop_owner')
-      .map((p) => {
-        const shop = db.shops.find((s) => s.ownerId === p.id);
-        if (!shop) return null;
-        return {
-          profileId: p.id,
-          shopId: shop.id,
-          username: p.username,
-          firstName: p.firstName,
-          shopName: shop.name,
-          shopSlug: shop.slug,
-          hasPassword: Boolean(db.ownerCredentials[p.id]),
-        };
-      })
-      .filter(Boolean);
-    res.json({accounts: entries});
-  });
-
   app.post('/api/owner/auth/telegram-webapp', async (req, res) => {
     const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
     if (!botToken) {
@@ -903,6 +883,7 @@ async function startServer() {
       profile,
       shop: sanitizePublicShop(shop),
       isNewShop,
+      alreadyBound: !isNewShop,
     });
   });
 
@@ -914,17 +895,29 @@ async function startServer() {
     }
 
     const body = req.body || {};
+    const tgId =
+      typeof body.telegramUserId === 'string'
+        ? body.telegramUserId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40)
+        : '';
+    const rawUsername = typeof body.username === 'string' ? body.username.trim() : '';
+    const cleanUserBase = rawUsername
+      .replace(/^@/, '')
+      .replace(/[^a-zA-Z0-9_]/g, '_')
+      .toLowerCase();
+
+    if (!tgId || !cleanUserBase) {
+      res.status(400).json({
+        error: 'Both Telegram User ID and Telegram @username are required for one-time bot setup.',
+      });
+      return;
+    }
+
     const firstName =
       typeof body.firstName === 'string' && body.firstName.trim()
         ? body.firstName.trim().slice(0, 60)
-        : 'Merchant';
+        : cleanUserBase;
     const lastName = typeof body.lastName === 'string' ? body.lastName.trim().slice(0, 60) : '';
-    const phone = typeof body.phone === 'string' ? body.phone.trim().slice(0, 30) : '012 000 000';
-    const rawUsername = typeof body.username === 'string' ? body.username.trim() : '';
-    const tgId =
-      typeof body.telegramUserId === 'string' && body.telegramUserId.trim()
-        ? body.telegramUserId.trim().slice(0, 40)
-        : String(crypto.randomInt(500000000, 999999999));
+    const phone = typeof body.phone === 'string' ? body.phone.trim().slice(0, 30) : '';
 
     const suppliedPasscode = typeof body.passcode === 'string' ? body.passcode.trim() : '';
     if (suppliedPasscode && (suppliedPasscode.length < 6 || suppliedPasscode.length > 128)) {
@@ -932,19 +925,13 @@ async function startServer() {
       return;
     }
 
-    const cleanUserBase =
-      (rawUsername || `${firstName}_${tgId.slice(-4)}`)
-        .replace(/^@/, '')
-        .replace(/[^a-zA-Z0-9_]/g, '_')
-        .toLowerCase() || `merchant_${tgId.slice(-4)}`;
-
-    // Enforce 1 Telegram User = 1 Account = 1 Shop (cannot hijack an existing claimed account without password)
+    // Strict 1-time use: 1 Telegram User ID / 1 Telegram account = 1 Shop
     const existingByTg = db.profiles.find(
       (p) => p.telegramUserId === tgId || p.username.toLowerCase() === cleanUserBase,
     );
     if (existingByTg) {
       res.status(409).json({
-        error: `Account @${existingByTg.username} already exists. Sign in with your Shop Passcode instead.`,
+        error: `Telegram ID / @${existingByTg.username} can only be used once to create a shop. Sign in via Shop Owner Admin with @${existingByTg.username} and your passcode.`,
       });
       return;
     }
@@ -1159,63 +1146,6 @@ async function startServer() {
     });
   });
 
-  // One-time atomic claim for starter shops that don't yet have a password
-  app.post('/api/owner/auth/claim', async (req, res) => {
-    const ip = getClientIp(req);
-    if (isAuthRateLimited(ip)) {
-      res.status(429).json({error: 'Too many attempts. Wait 5 minutes before retrying.'});
-      return;
-    }
-
-    const shopId = typeof req.body?.shopId === 'string' ? req.body.shopId.trim() : '';
-    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
-    if (!shopId || passcode.length < 6 || passcode.length > 128) {
-      res.status(400).json({error: 'Choose a valid shop and passcode (6–128 characters).'});
-      return;
-    }
-
-    const shop = db.shops.find((s) => s.id === shopId);
-    const profile = shop ? db.profiles.find((p) => p.id === shop.ownerId && p.role === 'shop_owner') : undefined;
-    if (!shop || !profile) {
-      res.status(404).json({error: 'Shop owner account not found.'});
-      return;
-    }
-
-    if (db.ownerCredentials[profile.id]) {
-      res.status(409).json({error: 'This shop already has a passcode set. Please sign in.'});
-      return;
-    }
-
-    const {saltHex, hashHex} = hashSecretScrypt(passcode);
-    db.ownerCredentials[profile.id] = {
-      saltHex,
-      hashHex,
-      updatedAt: new Date().toISOString(),
-    };
-    await persistDb();
-    clearAuthFailures(ip);
-
-    const expiresAt = Date.now() + OWNER_TOKEN_TTL_MS;
-    const token = signSessionToken({
-      sub: profile.id,
-      actorName: `${profile.firstName} ${profile.lastName || ''}`.trim(),
-      role: 'shop_owner',
-      shopId: shop.id,
-      telegramUserId: profile.telegramUserId,
-      iat: Date.now(),
-      exp: expiresAt,
-      jti: crypto.randomUUID(),
-    });
-
-    res.status(201).json({
-      ok: true,
-      token,
-      expiresAt: new Date(expiresAt).toISOString(),
-      profile,
-      shop: sanitizePublicShop(shop),
-    });
-  });
-
   app.post('/api/owner/auth/login', (req, res) => {
     const ip = getClientIp(req);
     if (isAuthRateLimited(ip)) {
@@ -1241,10 +1171,7 @@ async function startServer() {
     if (!profile || !shop || !cred) {
       recordAuthFailure(ip);
       res.status(401).json({
-        error:
-          profile && !cred
-            ? 'This shop has not claimed an access passcode yet. Use First-Time Claim.'
-            : 'Invalid merchant username or passcode.',
+        error: 'Invalid merchant username or passcode.',
       });
       return;
     }
@@ -2052,7 +1979,7 @@ async function startServer() {
     const actorName =
       typeof req.body?.actorName === 'string' && req.body.actorName.trim()
         ? req.body.actorName.trim().slice(0, 80)
-        : 'Vannak Admin';
+        : 'Super Admin';
 
     if (passcode.length < 8 || passcode.length > 128) {
       res.status(400).json({error: 'Bootstrap passcode must be between 8 and 128 characters.'});
@@ -2117,7 +2044,7 @@ async function startServer() {
     const actorName =
       typeof req.body?.actorName === 'string' && req.body.actorName.trim()
         ? req.body.actorName.trim().slice(0, 80)
-        : 'Vannak Admin';
+        : 'Super Admin';
 
     if (!passcode) {
       res.status(400).json({error: 'Bootstrap passcode is required.'});
@@ -2228,7 +2155,7 @@ async function startServer() {
 
   app.get('/api/admin/console-data', requireSuperAdminBearer, (_req, res) => {
     res.json({
-      profiles: db.profiles,
+      profiles: db.profiles.filter((p) => p.role === 'super_admin' || p.role === 'shop_owner'),
       shops: db.shops.map(sanitizePublicShop),
       shopTypes: db.shopTypes,
       plans: db.plans,

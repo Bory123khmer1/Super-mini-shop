@@ -302,6 +302,10 @@ export const OwnerOrdersModule: React.FC<{shop: Shop}> = ({shop}) => {
                   <button
                     type="button"
                     onClick={() => {
+                      const tokenQ = activeSelectedOrder.trackingToken
+                        ? `?token=${encodeURIComponent(activeSelectedOrder.trackingToken)}&pay=1`
+                        : '?pay=1';
+                      window.location.hash = `#/shop/${encodeURIComponent(shop.slug)}/order/${encodeURIComponent(activeSelectedOrder.orderNumber)}${tokenQ}`;
                       setActiveStoreSlug(shop.slug);
                       setSharedOrderRef({
                         shopSlug: shop.slug,

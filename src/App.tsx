@@ -11,7 +11,7 @@ import {AppProvider, useApp} from './stores/AppContext';
 const AppShell: React.FC = () => {
   const {workspace, setWorkspace, setActiveStoreSlug, setSharedOrderRef} = useApp();
 
-  // Support clean hash-based deep links like #/shop/bory-coffee, #/shop/bory-coffee/order/BC-2026-1042?token=..., #/owner, #/admin, #/onboarding
+  // Support clean hash-based deep links like #/shop/<slug>, #/shop/<slug>/order/<orderNumber>?token=..., #/owner, #/admin, #/onboarding
   useEffect(() => {
     const syncFromHash = () => {
       const hash = window.location.hash;

@@ -25,7 +25,7 @@
     "roleAdmin": "ផ្ទាំងគ្រប់គ្រងប្រព័ន្ធ",
     "roleAdminDesc": "គ្រប់គ្រងហាងទាំងអស់ ប្រភេទហាង កញ្ចប់សេវា និងការទូទាត់ប្រាក់ប្រចាំខែ។",
     "roleTelegram": "បង្កើតហាងតាម Telegram",
-    "roleTelegramDesc": "ភ្ជាប់គណនី Telegram របស់អ្នក និងបង្កើតហាងផ្ទាល់ខ្លួនក្នុង ១០ ជំហាន។",
+    "roleTelegramDesc": "បង្កើតហាងដោយស្វ័យប្រវត្តិតែម្ដងតាមរយៈ Telegram ID និងគណនី Telegram របស់អ្នក — ចូលទៅហាង Profile និង Admin ភ្លាមៗ។",
     "openWorkspace": "ចាប់ផ្តើមបង្កើតហាង",
     "activeShopsTitle": "ហាងសាធារណៈដែលកំពុងដំណើរការ",
     "visitShop": "ចូលមើលហាង"

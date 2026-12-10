@@ -25,7 +25,7 @@
     "roleAdmin": "Platform Admin Console",
     "roleAdminDesc": "Govern shops, shop types, configurable plans, subscription payments, and audit logs.",
     "roleTelegram": "Create Shop via Telegram",
-    "roleTelegramDesc": "Connect your Telegram account and launch your own online shop in 10 guided steps.",
+    "roleTelegramDesc": "One-time auto setup via your Telegram ID and Telegram account — get your shop, profile, and admin instantly.",
     "openWorkspace": "Create My Shop",
     "activeShopsTitle": "Active Public Storefronts",
     "visitShop": "Visit Storefront"

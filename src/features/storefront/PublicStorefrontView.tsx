@@ -38,12 +38,10 @@ export const PublicStorefrontView: React.FC = () => {
     shops,
     bootstrapLoading,
     activeStoreSlug,
-    setActiveStoreSlug,
     sharedOrderRef,
     setSharedOrderRef,
     sharedOrder,
     sharedOrderLoading,
-    setWorkspace,
     categories,
     products,
     banners,
@@ -234,21 +232,10 @@ export const PublicStorefrontView: React.FC = () => {
     }
     return (
       <div className="min-h-screen bg-[#eceffd] flex flex-col">
-        <div className="p-6">
-          <button
-            type="button"
-            onClick={() => setWorkspace('hub')}
-            className="soft-btn-secondary rounded-full px-4 py-2 text-xs font-semibold"
-          >
-            ← Back to Workspace Hub
-          </button>
-        </div>
         <div className="m-auto max-w-md px-6">
           <EmptyState
-            title="No Active Storefront Available"
-            description="Create or activate a shop in the Onboarding Wizard to launch a public storefront."
-            actionLabel="Return to Hub"
-            onAction={() => setWorkspace('hub')}
+            title="Storefront Not Found"
+            description="This shop is not available or has not been published yet."
           />
         </div>
       </div>
@@ -362,21 +349,10 @@ export const PublicStorefrontView: React.FC = () => {
   if (shop.status !== 'active') {
     return (
       <div className="min-h-screen bg-[#eceffd] flex flex-col">
-        <div className="p-6">
-          <button
-            type="button"
-            onClick={() => setWorkspace('hub')}
-            className="soft-btn-secondary rounded-full px-4 py-2 text-xs font-semibold"
-          >
-            ← Back to Workspace Hub
-          </button>
-        </div>
         <div className="m-auto max-w-md px-6">
           <EmptyState
             title="Storefront Temporarily Unavailable"
-            description="This shop is currently disabled or suspended. Owner catalog and historical order records remain safely preserved."
-            actionLabel="Return to Hub"
-            onAction={() => setWorkspace('hub')}
+            description="This shop is currently offline. Please check back later."
           />
         </div>
       </div>
@@ -413,13 +389,6 @@ export const PublicStorefrontView: React.FC = () => {
             >
               {t('store.trackOrder')}
             </button>
-            <button
-              type="button"
-              onClick={() => setWorkspace('hub')}
-              className="hover:text-[#544ee8] whitespace-nowrap shrink-0"
-            >
-              {t('nav.hub')}
-            </button>
           </nav>
 
           <div className="flex items-center gap-3 shrink-0">
@@ -440,30 +409,9 @@ export const PublicStorefrontView: React.FC = () => {
       <div className="px-4 sm:px-6 py-1.5">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 text-xs text-[#7880a0]">
           <div className="flex flex-wrap items-center gap-2">
-            <label htmlFor="store-switcher" className="font-semibold text-[#4b5378]">
-              /shop/
-            </label>
-            <select
-              id="store-switcher"
-              value={shop.slug}
-              onChange={(e) => {
-                setActiveStoreSlug(e.target.value);
-                setSelectedCat('all');
-                setSubView('catalog');
-                setConfirmedOrder(null);
-              }}
-              className="soft-card-sm px-2.5 py-1 font-mono text-xs font-semibold text-[#544ee8] focus:outline-none"
-            >
-              {shops
-                .filter((s) => s.status === 'active' || s.id === shop.id)
-                .map((s) => (
-                  <option key={s.id} value={s.slug}>
-                    {s.slug} ({s.currency})
-                  </option>
-                ))}
-            </select>
-            <span aria-hidden="true">·</span>
-            <span className="font-medium">{shopType ? pick(shopType.name) : shop.shopTypeSlug}</span>
+            <span className="font-semibold text-[#4b5378]">
+              {shopType ? pick(shopType.name) : shop.shopTypeSlug} · {shop.currency}
+            </span>
           </div>
 
           <div className="flex items-center gap-2">

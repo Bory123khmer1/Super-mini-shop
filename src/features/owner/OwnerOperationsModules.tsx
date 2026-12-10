@@ -573,6 +573,7 @@ export const OwnerReportsAndLinkModule: React.FC<{
             <button
               type="button"
               onClick={() => {
+                window.location.hash = `#/shop/${encodeURIComponent(shop.slug)}`;
                 setActiveStoreSlug(shop.slug);
                 setWorkspace('storefront');
               }}

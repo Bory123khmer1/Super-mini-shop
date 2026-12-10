@@ -29,7 +29,6 @@ import type {
   NotificationItem,
   Order,
   OrderStatus,
-  OwnerDirectoryEntry,
   PaymentMethod,
   PlatformPayment,
   Product,
@@ -51,15 +50,6 @@ interface ToastMessage {
   type: 'success' | 'error' | 'info';
   message: string;
 }
-
-const GUEST_PROFILE: Profile = {
-  id: 'guest',
-  telegramUserId: '',
-  username: 'guest',
-  firstName: 'Guest',
-  role: 'customer',
-  createdAt: '',
-};
 
 const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   botUsername: '@SuperMiniShopBot',
@@ -98,15 +88,12 @@ interface AppContextValue {
   systemSettings: SystemSettings;
 
   // Owner Auth & Profile (in-memory Bearer token only)
-  currentProfile: Profile;
+  currentProfile: Profile | null;
   ownerVerified: boolean;
-  ownerDirectory: OwnerDirectoryEntry[];
   ownerRecoveryCode: string | null;
   clearOwnerRecoveryCode: () => void;
-  refreshOwnerDirectory: () => Promise<void>;
   loginShopOwner: (username: string, passcode: string) => Promise<{ok: boolean; error?: string}>;
-  claimStarterShopOwner: (shopId: string, passcode: string) => Promise<{ok: boolean; error?: string}>;
-  authenticateTelegramWebApp: (initData: string) => Promise<{ok: boolean; error?: string; shop?: Shop}>;
+  authenticateTelegramWebApp: (initData: string) => Promise<{ok: boolean; error?: string; shop?: Shop; isNewShop?: boolean}>;
   autoContinueWithTelegram: (override?: {
     telegramUserId?: string;
     username?: string;
@@ -259,7 +246,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
 
   const [workspace, setWorkspace] = useState<WorkspaceView>('hub');
   const [ownerInitialTab, setOwnerInitialTab] = useState<string | null>(null);
-  const [activeStoreSlug, setActiveStoreSlug] = useState<string>('bory-coffee');
+  const [activeStoreSlug, setActiveStoreSlug] = useState<string>('');
   const [sharedOrderRef, setSharedOrderRef] = useState<{
     shopSlug: string;
     orderNumber: string;
@@ -305,7 +292,6 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   const ownerBearerTokenRef = useRef<string | null>(null);
   const [ownerProfile, setOwnerProfile] = useState<Profile | null>(null);
   const [ownerShopId, setOwnerShopId] = useState<string | null>(null);
-  const [ownerDirectory, setOwnerDirectory] = useState<OwnerDirectoryEntry[]>([]);
   const [ownerRecoveryCode, setOwnerRecoveryCode] = useState<string | null>(null);
 
   const [adminBearerToken, setAdminBearerToken] = useState<string | null>(null);
@@ -316,7 +302,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
 
   const processedIdempotencyKeysRef = useRef<Set<string>>(new Set());
 
-  const currentProfile = useMemo<Profile>(() => {
+  const currentProfile = useMemo<Profile | null>(() => {
     if (adminBearerToken && workspace === 'admin') {
       return {
         id: 'prof-admin-1',
@@ -327,7 +313,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         createdAt: '',
       };
     }
-    return ownerProfile || GUEST_PROFILE;
+    return ownerProfile || null;
   }, [adminBearerToken, adminActorName, workspace, ownerProfile]);
 
   const currentOwnerShop = useMemo(
@@ -347,19 +333,6 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
-  }, []);
-
-  const refreshOwnerDirectory = useCallback(async () => {
-    try {
-      const res = await fetch('/api/owner/auth/directory');
-      if (!res.ok) return;
-      const data = (await res.json()) as {accounts?: OwnerDirectoryEntry[]};
-      if (Array.isArray(data.accounts)) {
-        setOwnerDirectory(data.accounts);
-      }
-    } catch {
-      // Ignore offline fetch failure
-    }
   }, []);
 
   const refreshPublicBootstrap = useCallback(async () => {
@@ -407,8 +380,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
 
   useEffect(() => {
     void refreshPublicBootstrap();
-    void refreshOwnerDirectory();
-  }, [refreshPublicBootstrap, refreshOwnerDirectory]);
+  }, [refreshPublicBootstrap]);
 
   // Hydrate IndexedDB drafts/cart/outbox when scopeKey changes
   useEffect(() => {
@@ -718,33 +690,6 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     }
   };
 
-  const claimStarterShopOwner: AppContextValue['claimStarterShopOwner'] = async (shopId, passcode) => {
-    try {
-      const res = await fetch('/api/owner/auth/claim', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({shopId, passcode}),
-      });
-      const data = (await res.json()) as {
-        ok?: boolean;
-        token?: string;
-        profile?: Profile;
-        error?: string;
-      };
-      if (!res.ok || !data.token) {
-        return {ok: false, error: data.error || 'Could not claim starter shop.'};
-      }
-      ownerBearerTokenRef.current = data.token;
-      setOwnerBearerToken(data.token);
-      setOwnerRecoveryCode(null);
-      await Promise.all([hydrateOwnerWorkspace(data.token), refreshOwnerDirectory()]);
-      pushToast('success', `Passcode claimed! Welcome @${data.profile?.username || 'owner'}.`);
-      return {ok: true};
-    } catch {
-      return {ok: false, error: 'Unable to reach server.'};
-    }
-  };
-
   const authenticateTelegramWebApp: AppContextValue['authenticateTelegramWebApp'] = async (initData) => {
     try {
       const res = await fetch('/api/owner/auth/telegram-webapp', {
@@ -767,7 +712,6 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       await Promise.all([
         hydrateOwnerWorkspace(data.token),
         refreshPublicBootstrap(),
-        refreshOwnerDirectory(),
       ]);
       pushToast(
         'success',
@@ -775,7 +719,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
           ? `Telegram verified & "${data.shop?.name.en}" auto-created!`
           : `Welcome back to ${data.shop?.name.en}!`,
       );
-      return {ok: true, shop: data.shop};
+      return {ok: true, shop: data.shop, isNewShop: data.isNewShop};
     } catch {
       return {ok: false, error: 'Unable to verify Telegram WebApp session.'};
     }
@@ -847,7 +791,6 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       await Promise.all([
         hydrateOwnerWorkspace(data.token),
         refreshPublicBootstrap(),
-        refreshOwnerDirectory(),
       ]);
       pushToast('success', `Telegram connected & "${data.shop.name.en}" auto-created!`);
       return {
@@ -890,7 +833,6 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       await Promise.all([
         hydrateOwnerWorkspace(data.token),
         refreshPublicBootstrap(),
-        refreshOwnerDirectory(),
       ]);
       pushToast('success', 'Shop published successfully!');
       return {ok: true, shop: data.shop};
@@ -1916,12 +1858,9 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         systemSettings,
         currentProfile,
         ownerVerified: Boolean(ownerBearerToken && ownerProfile && ownerShopId),
-        ownerDirectory,
         ownerRecoveryCode,
         clearOwnerRecoveryCode: () => setOwnerRecoveryCode(null),
-        refreshOwnerDirectory,
         loginShopOwner,
-        claimStarterShopOwner,
         authenticateTelegramWebApp,
         autoContinueWithTelegram,
         createShopFromWizard,

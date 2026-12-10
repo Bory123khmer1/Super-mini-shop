@@ -109,7 +109,7 @@ export const SuperAdminView: React.FC = () => {
   const [statusLoading, setStatusLoading] = useState(true);
   const [passcode, setPasscode] = useState('');
   const [confirmPasscode, setConfirmPasscode] = useState('');
-  const [actorNameInput, setActorNameInput] = useState('Vannak Admin');
+  const [actorNameInput, setActorNameInput] = useState('Super Admin');
   const [showPasscode, setShowPasscode] = useState(false);
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -213,7 +213,7 @@ export const SuperAdminView: React.FC = () => {
     const payload = JSON.stringify(
       {
         exportedAt: new Date().toISOString(),
-        exportedBy: `${currentProfile.firstName} ${currentProfile.lastName || ''}`.trim(),
+        exportedBy: currentProfile ? `${currentProfile.firstName} ${currentProfile.lastName || ''}`.trim() : 'Super Admin',
         totalEntries: filteredAuditLogs.length,
         logs: filteredAuditLogs,
       },
@@ -474,7 +474,7 @@ export const SuperAdminView: React.FC = () => {
           <div className="flex items-center gap-2.5 shrink-0">
             <span className="hidden lg:inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-[11px] font-semibold text-emerald-700">
               <ShieldCheck className="h-3.5 w-3.5" />
-              Verified · {currentProfile.firstName}
+              Verified · {currentProfile?.firstName || 'Super Admin'}
               {adminSessionExpiresAt ? ` (until ${new Date(adminSessionExpiresAt).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})})` : ''}
             </span>
             <button
@@ -615,27 +615,35 @@ export const SuperAdminView: React.FC = () => {
 
           {activeTab === 'users' && (
             <div className="soft-card overflow-hidden">
-              <div className="border-b border-[#eef0ff] px-5 py-3.5 text-sm font-bold text-[#1e2547]">Platform Users</div>
-              <table className="w-full text-left text-xs">
-                <thead className="bg-[#f7f8ff] text-[#7880a0] border-b border-[#eef0ff]">
-                  <tr>
-                    <th className="p-3.5">Telegram ID</th>
-                    <th className="p-3.5">Username</th>
-                    <th className="p-3.5">Name</th>
-                    <th className="p-3.5">Role</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#eef0ff]">
-                  {profiles.map((p) => (
-                    <tr key={p.id} className="hover:bg-[#f7f8ff]/80">
-                      <td className="p-3.5 font-mono text-[#7880a0]">{p.telegramUserId}</td>
-                      <td className="p-3.5 text-[#544ee8] font-semibold">@{p.username}</td>
-                      <td className="p-3.5 font-bold text-[#1e2547]">{p.firstName} {p.lastName}</td>
-                      <td className="p-3.5 uppercase font-bold text-[#4b5378]">{p.role}</td>
+              <div className="border-b border-[#eef0ff] px-5 py-3.5 text-sm font-bold text-[#1e2547]">
+                Verified Accounts (Super Admin & Shop Owners Only)
+              </div>
+              {profiles.length === 0 ? (
+                <div className="p-6 text-center text-xs text-[#7880a0]">
+                  No shop owner accounts created yet.
+                </div>
+              ) : (
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-[#f7f8ff] text-[#7880a0] border-b border-[#eef0ff]">
+                    <tr>
+                      <th className="p-3.5">Telegram ID</th>
+                      <th className="p-3.5">Username</th>
+                      <th className="p-3.5">Name</th>
+                      <th className="p-3.5">Role</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-[#eef0ff]">
+                    {profiles.map((p) => (
+                      <tr key={p.id} className="hover:bg-[#f7f8ff]/80">
+                        <td className="p-3.5 font-mono text-[#7880a0]">{p.telegramUserId}</td>
+                        <td className="p-3.5 text-[#544ee8] font-semibold">@{p.username}</td>
+                        <td className="p-3.5 font-bold text-[#1e2547]">{p.firstName} {p.lastName}</td>
+                        <td className="p-3.5 uppercase font-bold text-[#4b5378]">{p.role}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
             </div>
           )}
 

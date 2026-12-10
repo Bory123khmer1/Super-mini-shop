@@ -1,6 +1,6 @@
 export type Locale = 'km' | 'en';
 export type Currency = 'USD' | 'KHR';
-export type UserRole = 'super_admin' | 'shop_owner' | 'customer';
+export type UserRole = 'super_admin' | 'shop_owner';
 export type WorkspaceView = 'hub' | 'onboarding' | 'owner' | 'storefront' | 'admin';
 
 export type ShopTypeSlug =
@@ -394,15 +394,5 @@ export interface SystemSettings {
   botUsername: string;
   defaultExchangeRate: number;
   rateLimitPerMin: number;
-}
-
-export interface OwnerDirectoryEntry {
-  profileId: string;
-  shopId: string;
-  username: string;
-  firstName: string;
-  shopName: BilingualText;
-  shopSlug: string;
-  hasPassword: boolean;
 }
 

@@ -16,23 +16,28 @@ export const RoleHubView: React.FC = () => {
     shopTypes,
   } = useApp();
 
-  const defaultStoreSlug =
-    shops.find((s) => s.status === 'active')?.slug || shops[0]?.slug || 'bory-coffee';
+  const activeShops = shops.filter((s) => s.status === 'active');
+  const defaultStoreSlug = activeShops[0]?.slug || shops[0]?.slug || '';
 
   const launchStorefront = (slug: string) => {
+    if (!slug) return;
+    window.location.hash = `#/shop/${encodeURIComponent(slug)}`;
     setActiveStoreSlug(slug);
     setWorkspace('storefront');
   };
 
   const launchOwner = () => {
+    window.location.hash = '#/owner';
     setWorkspace('owner');
   };
 
   const launchAdmin = () => {
+    window.location.hash = '#/admin';
     setWorkspace('admin');
   };
 
   const launchAutoTelegramShop = () => {
+    window.location.hash = '#/onboarding';
     setWorkspace('onboarding');
   };
 
@@ -44,20 +49,25 @@ export const RoleHubView: React.FC = () => {
           <div className="soft-card-sm flex items-center justify-between gap-4 px-4 sm:px-6 py-3">
             <button
               type="button"
-              onClick={() => setWorkspace('hub')}
+              onClick={() => {
+                window.location.hash = '';
+                setWorkspace('hub');
+              }}
               className="text-base sm:text-lg font-bold tracking-tight text-[#1e2547] whitespace-nowrap shrink-0"
             >
               SUPER MINI SHOP
             </button>
 
             <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-[#6c7496]">
-              <button
-                type="button"
-                onClick={() => launchStorefront(defaultStoreSlug)}
-                className="hover:text-[#544ee8] transition-colors whitespace-nowrap shrink-0"
-              >
-                {t('hub.roleStorefront')}
-              </button>
+              {defaultStoreSlug && (
+                <button
+                  type="button"
+                  onClick={() => launchStorefront(defaultStoreSlug)}
+                  className="hover:text-[#544ee8] transition-colors whitespace-nowrap shrink-0"
+                >
+                  {t('hub.roleStorefront')}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={launchOwner}
@@ -113,24 +123,30 @@ export const RoleHubView: React.FC = () => {
           </p>
         </section>
 
-        {/* 4 Floating White Portal Cards with Soft Lavender Icon Tiles */}
-        <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-          <button
-            type="button"
-            onClick={() => launchStorefront('bory-coffee')}
-            className="soft-card group flex min-h-[44px] flex-col justify-between p-5 sm:p-6 text-left hover:-translate-y-0.5 transition-all"
-          >
-            <div>
-              <div className="soft-icon-tile-solid flex h-11 w-11 items-center justify-center">
-                <ShoppingBag className="h-5 w-5" />
+        {/* Role Portal Cards (Only Owner, Super Admin, Telegram Bot Auto-Setup + Live Storefront if available) */}
+        <section
+          className={`grid grid-cols-1 gap-5 ${
+            defaultStoreSlug ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-3'
+          }`}
+        >
+          {defaultStoreSlug && (
+            <button
+              type="button"
+              onClick={() => launchStorefront(defaultStoreSlug)}
+              className="soft-card group flex min-h-[44px] flex-col justify-between p-5 sm:p-6 text-left hover:-translate-y-0.5 transition-all"
+            >
+              <div>
+                <div className="soft-icon-tile-solid flex h-11 w-11 items-center justify-center">
+                  <ShoppingBag className="h-5 w-5" />
+                </div>
+                <h2 className="mt-4 text-base font-bold text-[#1e2547]">{t('hub.roleStorefront')}</h2>
+                <p className="mt-1.5 text-sm text-[#7880a0] leading-relaxed">{t('hub.roleStorefrontDesc')}</p>
               </div>
-              <h2 className="mt-4 text-base font-bold text-[#1e2547]">{t('hub.roleStorefront')}</h2>
-              <p className="mt-1.5 text-sm text-[#7880a0] leading-relaxed">{t('hub.roleStorefrontDesc')}</p>
-            </div>
-            <span className="mt-5 inline-flex items-center gap-1.5 text-xs font-semibold text-[#544ee8] group-hover:translate-x-0.5 transition-transform">
-              {t('hub.visitShop')} <ArrowRight className="h-3.5 w-3.5" />
-            </span>
-          </button>
+              <span className="mt-5 inline-flex items-center gap-1.5 text-xs font-semibold text-[#544ee8] group-hover:translate-x-0.5 transition-transform">
+                {t('hub.visitShop')} <ArrowRight className="h-3.5 w-3.5" />
+              </span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -189,7 +205,7 @@ export const RoleHubView: React.FC = () => {
           <div className="flex flex-wrap items-center justify-between gap-2 pb-4">
             <h2 className="text-lg sm:text-xl font-bold text-[#1e2547]">{t('hub.activeShopsTitle')}</h2>
             <span className="text-xs font-semibold text-[#7880a0] tabular-nums">
-              {shops.filter((s) => s.status === 'active').length} shops · 9 categories
+              {activeShops.length} shops
             </span>
           </div>
 
@@ -197,6 +213,23 @@ export const RoleHubView: React.FC = () => {
             {bootstrapLoading && shops.length === 0 ? (
               <div className="soft-card col-span-full p-8 text-center text-sm text-[#7880a0]">
                 Loading live storefronts from server...
+              </div>
+            ) : shops.length === 0 ? (
+              <div className="soft-card col-span-full p-8 text-center space-y-4">
+                <p className="text-sm font-semibold text-[#1e2547]">
+                  No live shops created yet.
+                </p>
+                <p className="text-xs text-[#7880a0]">
+                  Launch your first shop automatically using your Telegram ID & Telegram account.
+                </p>
+                <button
+                  type="button"
+                  onClick={launchAutoTelegramShop}
+                  className="soft-btn-primary inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-xs font-semibold"
+                >
+                  <Bot className="h-4 w-4" />
+                  {t('hub.openWorkspace')}
+                </button>
               </div>
             ) : (
               shops.map((shop) => {
