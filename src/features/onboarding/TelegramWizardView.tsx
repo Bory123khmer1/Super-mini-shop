@@ -145,6 +145,9 @@ export const TelegramWizardView: React.FC = () => {
     setOwnerInitialTab,
     setActiveStoreSlug,
     shopTypes,
+    bootstrapLoading,
+    backendUnavailable,
+    refreshPublicBootstrap,
     currentProfile,
     currentOwnerShop,
     ownerVerified,
@@ -327,7 +330,32 @@ export const TelegramWizardView: React.FC = () => {
               )}
             </div>
 
+            {/* Backend API unavailable diagnostic (e.g. static Shared URL without Node server) */}
+            {backendUnavailable && (
+              <div className="rounded-2xl bg-amber-50 border border-amber-200 p-4 text-xs text-amber-900 space-y-2">
+                <div className="font-bold flex items-center gap-1.5">
+                  <ShieldAlert className="h-4 w-4 text-amber-700 shrink-0" />
+                  Backend API Server Not Active on This URL (404 / 405)
+                </div>
+                <p>
+                  តំណភ្ជាប់នេះកំពុងបើកជា Static Preview ដោយគ្មាន Express Server (<code className="font-mono">/api/*</code> មិនទាន់ដំណើរការ)។ ដើម្បីប្រើប្រាស់ 100% នៅក្នុង Telegram Bot / Mini App សូម Publish កម្មវិធីទៅ Cloud Run ឬបើកតាម Server URL ដែលដំណើរការ Node backend។
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void refreshPublicBootstrap()}
+                  className="inline-flex items-center rounded-full bg-white px-3 py-1.5 font-semibold text-amber-900 shadow-xs hover:bg-amber-100"
+                >
+                  Retry Connection
+                </button>
+              </div>
+            )}
+
             {/* Single-Choice Shop Type Grid */}
+            {!bootstrapLoading && activeShopTypes.length === 0 && !backendUnavailable && (
+              <div className="rounded-2xl bg-[#f4f6ff] p-4 text-xs text-[#7880a0] text-center">
+                No active shop types found. Please check server status or refresh.
+              </div>
+            )}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
               {activeShopTypes.map((st) => {
                 const isSelected = selectedShopType === st.slug;

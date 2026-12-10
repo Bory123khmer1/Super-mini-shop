@@ -178,6 +178,7 @@ interface AppContextValue {
 
   // Bootstrap & Public Data
   bootstrapLoading: boolean;
+  backendUnavailable: boolean;
   refreshPublicBootstrap: () => Promise<void>;
   systemSettings: SystemSettings;
 
@@ -362,6 +363,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   const [sharedOrderLoading, setSharedOrderLoading] = useState(false);
 
   const [bootstrapLoading, setBootstrapLoading] = useState(true);
+  const [backendUnavailable, setBackendUnavailable] = useState(false);
   const [systemSettings, setSystemSettings] = useState<SystemSettings>(DEFAULT_SYSTEM_SETTINGS);
 
   const [shopTypes, setShopTypes] = useState<ShopTypeConfig[]>([]);
@@ -442,8 +444,14 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
 
   const refreshPublicBootstrap = useCallback(async () => {
     try {
-      const res = await fetch('/api/public/bootstrap');
-      if (!res.ok) throw new Error('Bootstrap failed');
+      const res = await fetch('/api/public/bootstrap', {cache: 'no-store'});
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (!res.ok || !contentType.includes('application/json')) {
+        if (res.status === 404 || !contentType.includes('application/json')) {
+          setBackendUnavailable(true);
+        }
+        throw new Error(`Bootstrap failed (${res.status})`);
+      }
       const data = (await res.json()) as {
         shopTypes: ShopTypeConfig[];
         plans: SubscriptionPlan[];
@@ -455,6 +463,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         banners: Banner[];
         systemSettings?: SystemSettings;
       };
+      setBackendUnavailable(false);
       setShopTypes(data.shopTypes || []);
       setPlans(data.plans || []);
       setShops(data.shops || []);
@@ -1995,6 +2004,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         sharedOrderLoading,
         fetchSharedOrderByToken,
         bootstrapLoading,
+        backendUnavailable,
         refreshPublicBootstrap,
         systemSettings,
         currentProfile,

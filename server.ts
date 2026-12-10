@@ -2412,7 +2412,10 @@ async function startServer() {
     res.status(500).send('Internal server error.');
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  const isProd =
+    process.env.NODE_ENV === 'production' || process.env.npm_lifecycle_event === 'start';
+
+  if (!isProd) {
     const {createServer: createViteServer} = await import('vite');
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
