@@ -830,16 +830,31 @@ async function startServer() {
     }
 
     const initData = typeof req.body?.initData === 'string' ? req.body.initData : '';
+    const checkOnly = req.body?.checkOnly === true;
     const verified = verifyTelegramWebAppInitData(initData, botToken);
     if (!verified.ok) {
       res.status(401).json({error: verified.error});
       return;
     }
 
-    let profile = db.profiles.find((p) => p.telegramUserId === verified.user.id);
+    const existingProfile = db.profiles.find((p) => p.telegramUserId === verified.user.id);
+    const existingShop = existingProfile
+      ? db.shops.find((s) => s.ownerId === existingProfile.id)
+      : undefined;
+
+    if (checkOnly && (!existingProfile || !existingShop)) {
+      res.json({
+        ok: true,
+        alreadyBound: false,
+        user: verified.user,
+      });
+      return;
+    }
+
+    let profile = existingProfile;
     if (!profile) {
       const cleanUser =
-        (verified.user.username || `${verified.user.firstName}_${verified.user.id.slice(-4)}`)
+        (verified.user.username || `tg_${verified.user.id}`)
           .replace(/^@/, '')
           .replace(/[^a-zA-Z0-9_]/g, '_')
           .toLowerCase() || `tg_${verified.user.id.slice(-6)}`;
@@ -858,7 +873,12 @@ async function startServer() {
     let shop = db.shops.find((s) => s.ownerId === profile!.id);
     let isNewShop = false;
     if (!shop) {
-      const created = createAutoShopRecord({profile});
+      const shopTypeSlug =
+        typeof req.body?.shopTypeSlug === 'string' &&
+        db.shopTypes.some((st) => st.slug === req.body.shopTypeSlug && st.active)
+          ? (req.body.shopTypeSlug as Shop['shopTypeSlug'])
+          : 'coffee';
+      const created = createAutoShopRecord({profile, shopTypeSlug});
       shop = created.shop;
       isNewShop = true;
     }
@@ -882,6 +902,7 @@ async function startServer() {
       expiresAt: new Date(expiresAt).toISOString(),
       profile,
       shop: sanitizePublicShop(shop),
+      user: verified.user,
       isNewShop,
       alreadyBound: !isNewShop,
     });

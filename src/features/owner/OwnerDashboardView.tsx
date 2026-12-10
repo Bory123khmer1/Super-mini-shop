@@ -307,7 +307,7 @@ export const OwnerDashboardView: React.FC = () => {
                 onClick={() => setWorkspace('onboarding')}
                 className="soft-btn-primary w-full rounded-full py-2.5 text-xs font-bold"
               >
-                Continue with Telegram Bot →
+                Open Telegram Bot Setup →
               </button>
               {ownerVerified && !currentOwnerShop && (
                 <EmptyState

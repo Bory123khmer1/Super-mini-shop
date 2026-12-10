@@ -93,8 +93,19 @@ interface AppContextValue {
   ownerRecoveryCode: string | null;
   clearOwnerRecoveryCode: () => void;
   loginShopOwner: (username: string, passcode: string) => Promise<{ok: boolean; error?: string}>;
-  authenticateTelegramWebApp: (initData: string) => Promise<{ok: boolean; error?: string; shop?: Shop; isNewShop?: boolean}>;
+  authenticateTelegramWebApp: (
+    initData: string,
+    options?: {checkOnly?: boolean; shopTypeSlug?: Shop['shopTypeSlug']},
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    shop?: Shop;
+    isNewShop?: boolean;
+    alreadyBound?: boolean;
+    user?: {id: string; username?: string; firstName: string; lastName?: string};
+  }>;
   autoContinueWithTelegram: (override?: {
+    initData?: string;
     telegramUserId?: string;
     username?: string;
     firstName?: string;
@@ -690,21 +701,40 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     }
   };
 
-  const authenticateTelegramWebApp: AppContextValue['authenticateTelegramWebApp'] = async (initData) => {
+  const authenticateTelegramWebApp: AppContextValue['authenticateTelegramWebApp'] = async (
+    initData,
+    options,
+  ) => {
     try {
       const res = await fetch('/api/owner/auth/telegram-webapp', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({initData}),
+        body: JSON.stringify({
+          initData,
+          checkOnly: options?.checkOnly === true,
+          shopTypeSlug: options?.shopTypeSlug,
+        }),
       });
       const data = (await res.json()) as {
         ok?: boolean;
         token?: string;
         shop?: Shop;
         isNewShop?: boolean;
+        alreadyBound?: boolean;
+        user?: {id: string; username?: string; firstName: string; lastName?: string};
         error?: string;
       };
-      if (!res.ok || !data.token) {
+      if (!res.ok) {
+        return {ok: false, error: data.error || 'Telegram WebApp verification failed.'};
+      }
+      if (options?.checkOnly && !data.alreadyBound) {
+        return {
+          ok: true,
+          alreadyBound: false,
+          user: data.user,
+        };
+      }
+      if (!data.token) {
         return {ok: false, error: data.error || 'Telegram WebApp verification failed.'};
       }
       ownerBearerTokenRef.current = data.token;
@@ -716,10 +746,16 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       pushToast(
         'success',
         data.isNewShop
-          ? `Telegram verified & "${data.shop?.name.en}" auto-created!`
+          ? `Shop "${data.shop?.name.en}" auto-created!`
           : `Welcome back to ${data.shop?.name.en}!`,
       );
-      return {ok: true, shop: data.shop, isNewShop: data.isNewShop};
+      return {
+        ok: true,
+        shop: data.shop,
+        isNewShop: data.isNewShop,
+        alreadyBound: data.alreadyBound,
+        user: data.user,
+      };
     } catch {
       return {ok: false, error: 'Unable to verify Telegram WebApp session.'};
     }
@@ -748,23 +784,31 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     tgWebApp?.ready?.();
     tgWebApp?.expand?.();
 
-    // If genuine Telegram Mini App signed initData is present and no custom form override was passed,
-    // verify cryptographically via /api/owner/auth/telegram-webapp first.
-    if (tgWebApp?.initData && !override) {
-      const tgRes = await authenticateTelegramWebApp(tgWebApp.initData);
+    // If genuine Telegram Mini App signed initData is present, verify cryptographically first.
+    const signedInitData = override?.initData || tgWebApp?.initData;
+    if (signedInitData) {
+      const tgRes = await authenticateTelegramWebApp(signedInitData, {
+        shopTypeSlug: override?.shopTypeSlug,
+      });
       if (tgRes.ok && tgRes.shop) {
-        return {ok: true, shop: tgRes.shop, isNewShop: true};
+        return {ok: true, shop: tgRes.shop, isNewShop: tgRes.isNewShop ?? true};
       }
     }
 
     const tgUser = tgWebApp?.initDataUnsafe?.user;
+    const resolvedTgId = override?.telegramUserId || (tgUser?.id ? String(tgUser.id) : undefined);
+    const resolvedUsername =
+      override?.username ||
+      tgUser?.username ||
+      (resolvedTgId ? `tg_${resolvedTgId}` : undefined);
+
     try {
       const res = await fetch('/api/owner/auth/auto-create-shop', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
-          telegramUserId: override?.telegramUserId || (tgUser?.id ? String(tgUser.id) : undefined),
-          username: override?.username || tgUser?.username,
+          telegramUserId: resolvedTgId,
+          username: resolvedUsername,
           firstName: override?.firstName || tgUser?.first_name,
           lastName: override?.lastName || tgUser?.last_name,
           phone: override?.phone,
@@ -792,7 +836,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         hydrateOwnerWorkspace(data.token),
         refreshPublicBootstrap(),
       ]);
-      pushToast('success', `Telegram connected & "${data.shop.name.en}" auto-created!`);
+      pushToast('success', `Shop "${data.shop.name.en}" auto-created!`);
       return {
         ok: true,
         profile: data.profile,

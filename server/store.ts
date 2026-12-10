@@ -305,6 +305,18 @@ export function appendAdminAudit(entry: Omit<AdminLog, 'id' | 'source' | 'create
   return log;
 }
 
+const SHOP_TYPE_DEFAULT_BANNERS: Record<Shop['shopTypeSlug'], string> = {
+  coffee: '/src/assets/images/shop_banner_coffee_1796879853773.jpg',
+  clothing: '/src/assets/images/product_linen_shirt_1796879855323.jpg',
+  shoes: '/src/assets/images/product_linen_shirt_1796879855323.jpg',
+  cosmetics: '/src/assets/images/product_skincare_serum_1796879852812.jpg',
+  grocery: '/src/assets/images/product_matcha_oat_1796879852986.jpg',
+  electronics: '/src/assets/images/shop_banner_coffee_1796879853773.jpg',
+  jewelry: '/src/assets/images/product_skincare_serum_1796879852812.jpg',
+  pharmacy: '/src/assets/images/product_skincare_serum_1796879852812.jpg',
+  home_supplies: '/src/assets/images/product_coffee_beans_1796879855640.jpg',
+};
+
 export function createAutoShopRecord(params: {
   profile: Profile;
   shopTypeSlug?: Shop['shopTypeSlug'];
@@ -319,11 +331,17 @@ export function createAutoShopRecord(params: {
     uniqueSlug = `${baseSlug}-${suffix++}`;
   }
 
+  const resolvedShopType =
+    db.shopTypes.find((st) => st.slug === params.shopTypeSlug && st.active) ||
+    db.shopTypes.find((st) => st.active) ||
+    db.shopTypes[0];
+  const resolvedSlug: Shop['shopTypeSlug'] = resolvedShopType?.slug || 'coffee';
+
   const shopId = `shop-${Date.now()}`;
   const subId = `sub-${Date.now()}`;
   const now = new Date().toISOString();
-  const displayNameEn = `${params.profile.firstName}'s Shop`;
-  const displayNameKm = `ហាង ${params.profile.firstName}`;
+  const displayNameEn = `${params.profile.firstName}'s ${resolvedShopType ? resolvedShopType.name.en : 'Shop'}`;
+  const displayNameKm = `${resolvedShopType ? resolvedShopType.name.km : 'ហាង'} · ${params.profile.firstName}`;
   const logoLetters =
     `${params.profile.firstName.slice(0, 1)}${(params.profile.lastName || params.profile.firstName.slice(1)).slice(0, 1)}`.toUpperCase() ||
     'SM';
@@ -331,15 +349,20 @@ export function createAutoShopRecord(params: {
   const newShop: Shop = {
     id: shopId,
     ownerId: params.profile.id,
-    shopTypeSlug: params.shopTypeSlug || 'coffee',
+    shopTypeSlug: resolvedSlug,
     slug: uniqueSlug,
     name: {km: displayNameKm, en: displayNameEn},
-    description: {
-      km: 'ហាងអនឡាញបង្កើតដោយស្វ័យប្រវត្តិ — អ្នកអាចកែប្រែព័ត៌មាននៅផ្ទាំង Admin គ្រប់ពេល',
-      en: 'Auto-created Telegram shop — customize your branding, products, and QR anytime in Shop Admin.',
-    },
+    description: resolvedShopType
+      ? {
+          km: `${resolvedShopType.description.km} — កែប្រែព័ត៌មានហាង និងទំនិញនៅផ្ទាំង Admin`,
+          en: `${resolvedShopType.description.en} — Customize branding, products, and QR anytime in Shop Admin.`,
+        }
+      : {
+          km: 'ហាងអនឡាញបង្កើតដោយស្វ័យប្រវត្តិ — កែប្រែព័ត៌មាននៅផ្ទាំង Admin គ្រប់ពេល',
+          en: 'Auto-created Telegram shop — customize your branding, products, and QR anytime in Shop Admin.',
+        },
     logoText: logoLetters,
-    bannerUrl: '/src/assets/images/shop_banner_coffee_1796879853773.jpg',
+    bannerUrl: SHOP_TYPE_DEFAULT_BANNERS[resolvedSlug] || '/src/assets/images/shop_banner_coffee_1796879853773.jpg',
     defaultLanguage: 'km',
     currency: 'USD',
     exchangeRate: db.systemSettings.defaultExchangeRate || 4100,
@@ -398,7 +421,9 @@ export function createAutoShopRecord(params: {
   db.categories.push({
     id: `cat-auto-${shopId}`,
     shopId,
-    name: {km: 'ទំនិញទូទៅ', en: 'General Items'},
+    name: resolvedShopType
+      ? {km: resolvedShopType.name.km, en: resolvedShopType.name.en}
+      : {km: 'ទំនិញទូទៅ', en: 'General Items'},
     sortOrder: 1,
     active: true,
   });
