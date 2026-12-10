@@ -90,6 +90,8 @@ interface AppContextValue {
   setActiveStoreSlug: (slug: string) => void;
   sharedOrderRef: {shopSlug: string; orderNumber: string; token?: string; pay?: boolean} | null;
   setSharedOrderRef: (ref: {shopSlug: string; orderNumber: string; token?: string; pay?: boolean} | null) => void;
+  ownerInitialTab: string | null;
+  setOwnerInitialTab: (tab: string | null) => void;
   currentProfile: Profile;
   switchProfile: (profileId: string) => Promise<void>;
   registerTelegramUser: (payload: {
@@ -99,6 +101,14 @@ interface AppContextValue {
     lastName?: string;
     phone?: string;
   }) => {profile: Profile; existingShop?: Shop};
+  autoContinueWithTelegram: (override?: {
+    telegramUserId?: string;
+    username?: string;
+    firstName?: string;
+    lastName?: string;
+    phone?: string;
+    shopTypeSlug?: Shop['shopTypeSlug'];
+  }) => {profile: Profile; shop: Shop; isNewShop: boolean};
 
   // Connectivity & Sync
   isOnline: boolean;
@@ -152,6 +162,7 @@ interface AppContextValue {
     shop?: Shop;
   };
   updateShop: (shopId: string, patch: Partial<Shop>) => {ok: boolean; error?: string};
+  updateShopAdmin: (shopId: string, patch: Partial<Shop>) => {ok: boolean; error?: string};
   saveProduct: (product: Product, forceOfflineDraft?: boolean) => Promise<void>;
   archiveProduct: (productId: string) => Promise<void>;
   duplicateProduct: (productId: string) => Promise<void>;
@@ -223,6 +234,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   const {isOnline, simulatedOffline, setSimulatedOffline} = useOnlineStatus();
 
   const [workspace, setWorkspace] = useState<WorkspaceView>('hub');
+  const [ownerInitialTab, setOwnerInitialTab] = useState<string | null>(null);
   const [activeStoreSlug, setActiveStoreSlug] = useState<string>('bory-coffee');
   const [sharedOrderRef, setSharedOrderRef] = useState<{
     shopSlug: string;
@@ -474,6 +486,169 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     setProfiles((prev) => [...prev, created]);
     setCurrentProfileId(created.id);
     return {profile: created, existingShop: undefined};
+  };
+
+  const autoContinueWithTelegram: AppContextValue['autoContinueWithTelegram'] = (override) => {
+    const tgWebApp = (
+      window as Window & {
+        Telegram?: {
+          WebApp?: {
+            ready?: () => void;
+            expand?: () => void;
+            initDataUnsafe?: {
+              user?: {
+                id?: number | string;
+                username?: string;
+                first_name?: string;
+                last_name?: string;
+              };
+            };
+          };
+        };
+      }
+    ).Telegram?.WebApp;
+    tgWebApp?.ready?.();
+    tgWebApp?.expand?.();
+
+    const tgUser = tgWebApp?.initDataUnsafe?.user;
+    const rawId =
+      override?.telegramUserId?.trim() ||
+      (tgUser?.id ? String(tgUser.id) : '') ||
+      String(Math.floor(500000000 + Math.random() * 499999999));
+    const rawFirst =
+      override?.firstName?.trim() ||
+      tgUser?.first_name?.trim() ||
+      'Merchant';
+    const rawLast = override?.lastName?.trim() || tgUser?.last_name?.trim() || '';
+    const cleanUserBase = (
+      override?.username?.trim() ||
+      tgUser?.username?.trim() ||
+      `${rawFirst}_${rawId.slice(-4)}`
+    )
+      .replace(/^@/, '')
+      .replace(/[^a-zA-Z0-9_]/g, '_')
+      .toLowerCase();
+
+    const existingProfile = profiles.find((p) => p.telegramUserId === rawId);
+    let activeProf: Profile;
+    if (existingProfile) {
+      activeProf = existingProfile;
+      setCurrentProfileId(existingProfile.id);
+    } else {
+      activeProf = {
+        id: `prof-${Date.now()}`,
+        telegramUserId: rawId,
+        username: cleanUserBase,
+        firstName: rawFirst,
+        lastName: rawLast || undefined,
+        phone: override?.phone?.trim() || '012 000 000',
+        role: 'shop_owner',
+        createdAt: new Date().toISOString(),
+      };
+      setProfiles((prev) => [...prev, activeProf]);
+      setCurrentProfileId(activeProf.id);
+    }
+
+    const existingShop = shops.find((s) => s.ownerId === activeProf.id);
+    if (existingShop) {
+      setActiveStoreSlug(existingShop.slug);
+      pushToast('info', `Welcome back @${activeProf.username}! Loaded ${existingShop.name.en}.`);
+      return {profile: activeProf, shop: existingShop, isNewShop: false};
+    }
+
+    const baseSlug =
+      cleanUserBase.replace(/_/g, '-').replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '') ||
+      `shop-${rawId.slice(-4)}`;
+    let uniqueSlug = baseSlug;
+    let suffix = 2;
+    while (shops.some((s) => s.slug === uniqueSlug)) {
+      uniqueSlug = `${baseSlug}-${suffix++}`;
+    }
+
+    const shopId = `shop-${Date.now()}`;
+    const subId = `sub-${Date.now()}`;
+    const now = new Date().toISOString();
+    const displayNameEn = `${rawFirst}'s Shop`;
+    const displayNameKm = `ហាង ${rawFirst}`;
+    const logoLetters =
+      `${rawFirst.slice(0, 1)}${(rawLast || rawFirst.slice(1)).slice(0, 1)}`.toUpperCase() || 'SM';
+
+    const newShop: Shop = {
+      id: shopId,
+      ownerId: activeProf.id,
+      shopTypeSlug: override?.shopTypeSlug || 'coffee',
+      slug: uniqueSlug,
+      name: {km: displayNameKm, en: displayNameEn},
+      description: {
+        km: 'ហាងអនឡាញបង្កើតដោយស្វ័យប្រវត្តិ — អ្នកអាចកែប្រែព័ត៌មាននៅផ្ទាំង Admin គ្រប់ពេល',
+        en: 'Auto-created Telegram shop — customize your branding, products, and QR anytime in Admin.',
+      },
+      logoText: logoLetters,
+      bannerUrl: '/src/assets/images/shop_banner_coffee_1796879853773.jpg',
+      defaultLanguage: 'km',
+      currency: 'USD',
+      exchangeRate: 4100,
+      status: 'active',
+      phone: activeProf.phone || '012 000 000',
+      telegramHandle: `@${activeProf.username}`,
+      adminOrderLink: `https://t.me/${activeProf.username}`,
+      address: 'Phnom Penh, Cambodia',
+      paymentQrAccountName: `${rawFirst} ${rawLast}`.trim().toUpperCase(),
+      paymentQrBankName: 'ABA / Bakong KHQR',
+      paymentQrPayload: `KHQR:${uniqueSlug}:${activeProf.telegramUserId}`,
+      codEnabled: true,
+      adminLinkEnabled: true,
+      qrEnabled: true,
+      autoSendTelegramOrderSummary: true,
+      subscriptionId: subId,
+      createdAt: now,
+    };
+
+    const newSub: Subscription = {
+      id: subId,
+      shopId,
+      planId: 'plan-free',
+      status: 'active',
+      startsAt: now,
+      endsAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
+    };
+
+    setShops((prev) => [...prev, newShop]);
+    setSubscriptions((prev) => [...prev, newSub]);
+    setShippingMethods((prev) => [
+      ...prev,
+      {
+        id: `ship-pickup-${shopId}`,
+        shopId,
+        type: 'pickup',
+        name: {km: 'មកទទួលនៅហាងផ្ទាល់', en: 'In-Store Pickup'},
+        baseFee: 0,
+        notes: 'Pickup at shop counter',
+        active: true,
+      },
+      {
+        id: `ship-local-${shopId}`,
+        shopId,
+        type: 'local_delivery',
+        name: {km: 'ដឹកជញ្ជូនក្នុងក្រុង', en: 'Local Delivery'},
+        baseFee: 1.5,
+        notes: 'Same-day local rider',
+        active: true,
+      },
+    ]);
+    setCategories((prev) => [
+      ...prev,
+      {
+        id: `cat-auto-${shopId}`,
+        shopId,
+        name: {km: 'ទំនិញទូទៅ', en: 'General Items'},
+        sortOrder: 1,
+        active: true,
+      },
+    ]);
+    setActiveStoreSlug(newShop.slug);
+    pushToast('success', `Telegram connected & "${newShop.name.en}" auto-created!`);
+    return {profile: activeProf, shop: newShop, isNewShop: true};
   };
 
   // Cart Operations (Single-shop enforcement)
@@ -1327,6 +1502,25 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     pushToast('info', `Shop status set to ${status}.`);
   };
 
+  const updateShopAdmin = (shopId: string, patch: Partial<Shop>) => {
+    const res = updateShop(shopId, patch);
+    if (res.ok) {
+      setAdminLogs((prev) => [
+        {
+          id: `log-${Date.now()}`,
+          actorName: `${currentProfile.firstName} ${currentProfile.lastName || ''}`.trim(),
+          action: 'ADMIN_EDIT_SHOP',
+          targetType: 'shop',
+          targetId: shopId,
+          details: `Super Admin updated shop details (${patch.slug || shopId})`,
+          createdAt: new Date().toISOString(),
+        },
+        ...prev,
+      ]);
+    }
+    return res;
+  };
+
   const addSupportTicket = (shopId: string, subject: string, message: string) => {
     const shop = shops.find((s) => s.id === shopId);
     setTickets((prev) => [
@@ -1367,6 +1561,8 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       value={{
         workspace,
         setWorkspace,
+        ownerInitialTab,
+        setOwnerInitialTab,
         activeStoreSlug,
         setActiveStoreSlug,
         sharedOrderRef,
@@ -1374,6 +1570,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         currentProfile,
         switchProfile,
         registerTelegramUser,
+        autoContinueWithTelegram,
         isOnline,
         simulatedOffline,
         setSimulatedOffline,
@@ -1434,6 +1631,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         submitSubscriptionPayment,
         reviewPlatformPayment,
         toggleShopStatusAdmin,
+        updateShopAdmin,
         addSupportTicket,
         resolveTicketAdmin,
         markNotificationRead,

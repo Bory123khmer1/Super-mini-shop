@@ -1,4 +1,4 @@
-import React, {useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -79,6 +79,8 @@ export const OwnerDashboardView: React.FC = () => {
   const {t, pick, formatDualPrice, formatDate} = useTranslation();
   const {
     setWorkspace,
+    ownerInitialTab,
+    setOwnerInitialTab,
     setActiveStoreSlug,
     currentOwnerShop,
     currentProfile,
@@ -96,6 +98,13 @@ export const OwnerDashboardView: React.FC = () => {
   const [activeTab, setActiveTab] = useState<OwnerTab>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [showNotifications, setShowNotifications] = useState(false);
+
+  useEffect(() => {
+    if (ownerInitialTab) {
+      setActiveTab(ownerInitialTab as OwnerTab);
+      setOwnerInitialTab(null);
+    }
+  }, [ownerInitialTab, setOwnerInitialTab]);
 
   // Interactive sliders in dashboard overview
   const [goalTarget, setGoalTarget] = useState(500);

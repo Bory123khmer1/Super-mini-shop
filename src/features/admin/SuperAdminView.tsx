@@ -9,10 +9,12 @@ import {
   Layers,
   LayoutDashboard,
   LifeBuoy,
+  Pencil,
   Settings,
   ShieldCheck,
   Store,
   Users,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
@@ -23,6 +25,7 @@ import {
 import {EmptyState, LanguageToggle, StatusLabel} from '../../components/common/UIPrimitives';
 import {useTranslation} from '../../i18n';
 import {useApp} from '../../stores/AppContext';
+import type {Currency, Shop, ShopTypeSlug} from '../../types';
 
 type AdminTab =
   | 'overview'
@@ -53,6 +56,7 @@ export const SuperAdminView: React.FC = () => {
     tickets,
     adminLogs,
     toggleShopStatusAdmin,
+    updateShopAdmin,
     reviewPlatformPayment,
     resolveTicketAdmin,
     pushToast,
@@ -63,6 +67,39 @@ export const SuperAdminView: React.FC = () => {
   const [botUsername, setBotUsername] = useState('@SuperMiniShopBot');
   const [defaultRate, setDefaultRate] = useState(4100);
   const [rateLimitPerMin, setRateLimitPerMin] = useState(20);
+  const [editingShop, setEditingShop] = useState<Shop | null>(null);
+  const [editForm, setEditForm] = useState({
+    nameKm: '',
+    nameEn: '',
+    descKm: '',
+    descEn: '',
+    slug: '',
+    shopTypeSlug: 'coffee' as ShopTypeSlug,
+    currency: 'USD' as Currency,
+    exchangeRate: 4100,
+    phone: '',
+    telegramHandle: '',
+    adminOrderLink: '',
+    address: '',
+  });
+
+  const openEditShop = (s: Shop) => {
+    setEditingShop(s);
+    setEditForm({
+      nameKm: s.name.km,
+      nameEn: s.name.en,
+      descKm: s.description.km,
+      descEn: s.description.en,
+      slug: s.slug,
+      shopTypeSlug: s.shopTypeSlug,
+      currency: s.currency,
+      exchangeRate: s.exchangeRate,
+      phone: s.phone,
+      telegramHandle: s.telegramHandle,
+      adminOrderLink: s.adminOrderLink || '',
+      address: s.address,
+    });
+  };
 
   if (currentProfile.role !== 'super_admin') {
     return (
@@ -289,15 +326,24 @@ export const SuperAdminView: React.FC = () => {
                         />
                       </td>
                       <td className="p-3.5 text-right">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            toggleShopStatusAdmin(s.id, s.status === 'active' ? 'suspended' : 'active')
-                          }
-                          className="soft-btn-secondary rounded-full px-3.5 py-1.5 font-semibold"
-                        >
-                          {s.status === 'active' ? 'Suspend' : 'Activate'}
-                        </button>
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => openEditShop(s)}
+                            className="soft-btn-primary inline-flex items-center gap-1 rounded-full px-3.5 py-1.5 font-semibold"
+                          >
+                            <Pencil className="h-3 w-3" /> Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              toggleShopStatusAdmin(s.id, s.status === 'active' ? 'suspended' : 'active')
+                            }
+                            className="soft-btn-secondary rounded-full px-3.5 py-1.5 font-semibold"
+                          >
+                            {s.status === 'active' ? 'Suspend' : 'Activate'}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -553,6 +599,182 @@ export const SuperAdminView: React.FC = () => {
           )}
         </main>
       </div>
+
+      {editingShop && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1e2547]/45 backdrop-blur-xs p-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const res = updateShopAdmin(editingShop.id, {
+                name: {km: editForm.nameKm.trim(), en: editForm.nameEn.trim()},
+                description: {km: editForm.descKm.trim(), en: editForm.descEn.trim()},
+                slug: editForm.slug,
+                shopTypeSlug: editForm.shopTypeSlug,
+                currency: editForm.currency,
+                exchangeRate: Number(editForm.exchangeRate) || 4100,
+                phone: editForm.phone.trim(),
+                telegramHandle: editForm.telegramHandle.trim(),
+                adminOrderLink: editForm.adminOrderLink.trim() || undefined,
+                address: editForm.address.trim(),
+              });
+              if (!res.ok) {
+                pushToast('error', res.error || 'Could not update shop.');
+                return;
+              }
+              setEditingShop(null);
+            }}
+            className="soft-card max-h-[90vh] w-full max-w-xl overflow-y-auto p-6 space-y-4 text-xs"
+          >
+            <div className="flex items-center justify-between border-b border-[#eef0ff] pb-3">
+              <h3 className="text-base font-bold text-[#1e2547]">
+                Edit Shop · {pick(editingShop.name)}
+              </h3>
+              <button type="button" onClick={() => setEditingShop(null)} className="soft-icon-tile p-1.5">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-semibold text-[#4b5378]">Shop Name (Khmer)</label>
+                <input
+                  value={editForm.nameKm}
+                  onChange={(e) => setEditForm({...editForm, nameKm: e.target.value})}
+                  required
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm text-[#1e2547] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#4b5378]">Shop Name (English)</label>
+                <input
+                  value={editForm.nameEn}
+                  onChange={(e) => setEditForm({...editForm, nameEn: e.target.value})}
+                  required
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm text-[#1e2547] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block font-semibold text-[#4b5378]">Public Slug</label>
+                <input
+                  value={editForm.slug}
+                  onChange={(e) => setEditForm({...editForm, slug: e.target.value})}
+                  required
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 font-mono text-[#1e2547] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#4b5378]">Shop Type</label>
+                <select
+                  value={editForm.shopTypeSlug}
+                  onChange={(e) => setEditForm({...editForm, shopTypeSlug: e.target.value as ShopTypeSlug})}
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-[#1e2547] focus:outline-none"
+                >
+                  {shopTypes.map((st) => (
+                    <option key={st.id} value={st.slug}>
+                      {pick(st.name)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-[#4b5378]">Currency</label>
+                <select
+                  value={editForm.currency}
+                  onChange={(e) => setEditForm({...editForm, currency: e.target.value as Currency})}
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-[#1e2547] focus:outline-none"
+                >
+                  <option value="USD">USD</option>
+                  <option value="KHR">KHR</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-semibold text-[#4b5378]">Description (Khmer)</label>
+                <textarea
+                  rows={2}
+                  value={editForm.descKm}
+                  onChange={(e) => setEditForm({...editForm, descKm: e.target.value})}
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-[#1e2547] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#4b5378]">Description (English)</label>
+                <textarea
+                  rows={2}
+                  value={editForm.descEn}
+                  onChange={(e) => setEditForm({...editForm, descEn: e.target.value})}
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-[#1e2547] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block font-semibold text-[#4b5378]">Phone</label>
+                <input
+                  value={editForm.phone}
+                  onChange={(e) => setEditForm({...editForm, phone: e.target.value})}
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-[#1e2547] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#4b5378]">Telegram</label>
+                <input
+                  value={editForm.telegramHandle}
+                  onChange={(e) => setEditForm({...editForm, telegramHandle: e.target.value})}
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-[#1e2547] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#4b5378]">Exchange Rate (KHR)</label>
+                <input
+                  type="number"
+                  value={editForm.exchangeRate}
+                  onChange={(e) => setEditForm({...editForm, exchangeRate: Number(e.target.value) || 4100})}
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 tabular-nums text-[#1e2547] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-semibold text-[#4b5378]">Admin Order Link</label>
+                <input
+                  value={editForm.adminOrderLink}
+                  onChange={(e) => setEditForm({...editForm, adminOrderLink: e.target.value})}
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 font-mono text-[#1e2547] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#4b5378]">Address</label>
+                <input
+                  value={editForm.address}
+                  onChange={(e) => setEditForm({...editForm, address: e.target.value})}
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-[#1e2547] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingShop(null)}
+                className="soft-btn-secondary rounded-full px-4 py-2 font-semibold"
+              >
+                Cancel
+              </button>
+              <button type="submit" className="soft-btn-primary rounded-full px-5 py-2 font-bold">
+                Save Shop Changes
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

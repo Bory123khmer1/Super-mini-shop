@@ -13,6 +13,7 @@ export const RoleHubView: React.FC = () => {
     profiles,
     currentProfile,
     switchProfile,
+    autoContinueWithTelegram,
     setWorkspace,
     setActiveStoreSlug,
     shopTypes,
@@ -37,6 +38,23 @@ export const RoleHubView: React.FC = () => {
       await switchProfile(admin.id);
     }
     setWorkspace('admin');
+  };
+
+  const launchAutoTelegramShop = () => {
+    // If user is on default demo profile or super_admin, auto-connect a fresh Telegram merchant and auto-create their shop.
+    // If already switched to an auto-created Telegram user, respect 1 Telegram User = 1 Shop and resume their shop.
+    if (currentProfile.id !== 'prof-owner-1' && currentProfile.role === 'shop_owner') {
+      autoContinueWithTelegram({
+        telegramUserId: currentProfile.telegramUserId,
+        username: currentProfile.username,
+        firstName: currentProfile.firstName,
+        lastName: currentProfile.lastName,
+        phone: currentProfile.phone,
+      });
+    } else {
+      autoContinueWithTelegram();
+    }
+    setWorkspace('onboarding');
   };
 
   return (
@@ -77,7 +95,7 @@ export const RoleHubView: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => setWorkspace('onboarding')}
+                onClick={launchAutoTelegramShop}
                 className="hover:text-[#544ee8] transition-colors whitespace-nowrap shrink-0"
               >
                 {t('hub.roleTelegram')}
@@ -87,7 +105,7 @@ export const RoleHubView: React.FC = () => {
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => setWorkspace('onboarding')}
+                onClick={launchAutoTelegramShop}
                 className="soft-btn-primary min-h-[40px] rounded-full px-4 py-2 text-xs font-semibold whitespace-nowrap shrink-0"
               >
                 {t('hub.openWorkspace')}
@@ -171,7 +189,7 @@ export const RoleHubView: React.FC = () => {
 
           <button
             type="button"
-            onClick={() => setWorkspace('onboarding')}
+            onClick={launchAutoTelegramShop}
             className="soft-card group flex min-h-[44px] flex-col justify-between p-5 sm:p-6 text-left hover:-translate-y-0.5 transition-all"
           >
             <div>

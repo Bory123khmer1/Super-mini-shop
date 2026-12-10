@@ -5,7 +5,7 @@ import {EmptyState, StatusLabel} from '../../components/common/UIPrimitives';
 import {useTranslation} from '../../i18n';
 import {normalizeAdminLink} from '../../lib/orderLink';
 import {useApp} from '../../stores/AppContext';
-import type {Shop, StockMovement} from '../../types';
+import type {Locale, Shop, ShopTypeSlug, StockMovement} from '../../types';
 
 export const OwnerCategoriesModule: React.FC<{shop: Shop}> = ({shop}) => {
   const {pick} = useTranslation();
@@ -389,6 +389,7 @@ export const OwnerReportsAndLinkModule: React.FC<{
   const {
     orders,
     products,
+    shopTypes,
     plans,
     subscriptions,
     platformPayments,
@@ -402,8 +403,17 @@ export const OwnerReportsAndLinkModule: React.FC<{
   } = useApp();
   const {pick, formatDualPrice, formatDate} = useTranslation();
 
+  const [shopTypeSlug, setShopTypeSlug] = useState<ShopTypeSlug>(shop.shopTypeSlug);
   const [nameKm, setNameKm] = useState(shop.name.km);
   const [nameEn, setNameEn] = useState(shop.name.en);
+  const [descKm, setDescKm] = useState(shop.description.km);
+  const [descEn, setDescEn] = useState(shop.description.en);
+  const [logoText, setLogoText] = useState(shop.logoText);
+  const [bannerUrl, setBannerUrl] = useState(shop.bannerUrl || '');
+  const [defaultLanguage, setDefaultLanguage] = useState<Locale>(shop.defaultLanguage);
+  const [phone, setPhone] = useState(shop.phone);
+  const [telegramHandle, setTelegramHandle] = useState(shop.telegramHandle);
+  const [address, setAddress] = useState(shop.address);
   const [slugInput, setSlugInput] = useState(shop.slug);
   const [bankName, setBankName] = useState(shop.paymentQrBankName);
   const [accName, setAccName] = useState(shop.paymentQrAccountName);
@@ -422,8 +432,17 @@ export const OwnerReportsAndLinkModule: React.FC<{
   const [ticketMsg, setTicketMsg] = useState('');
 
   useEffect(() => {
+    setShopTypeSlug(shop.shopTypeSlug);
     setNameKm(shop.name.km);
     setNameEn(shop.name.en);
+    setDescKm(shop.description.km);
+    setDescEn(shop.description.en);
+    setLogoText(shop.logoText);
+    setBannerUrl(shop.bannerUrl || '');
+    setDefaultLanguage(shop.defaultLanguage);
+    setPhone(shop.phone);
+    setTelegramHandle(shop.telegramHandle);
+    setAddress(shop.address);
     setSlugInput(shop.slug);
     setBankName(shop.paymentQrBankName);
     setAccName(shop.paymentQrAccountName);
@@ -650,7 +669,15 @@ export const OwnerReportsAndLinkModule: React.FC<{
         onSubmit={(e) => {
           e.preventDefault();
           const res = updateShop(shop.id, {
+            shopTypeSlug,
             name: {km: nameKm, en: nameEn},
+            description: {km: descKm, en: descEn},
+            logoText: logoText.trim().slice(0, 3).toUpperCase() || shop.logoText,
+            bannerUrl: bannerUrl.trim() || undefined,
+            defaultLanguage,
+            phone: phone.trim(),
+            telegramHandle: telegramHandle.trim(),
+            address: address.trim(),
             slug: slugInput,
             paymentQrBankName: bankName,
             paymentQrAccountName: accName,
@@ -668,6 +695,34 @@ export const OwnerReportsAndLinkModule: React.FC<{
       >
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
+            <label className="block text-xs font-semibold text-[#4b5378]">Shop Type</label>
+            <select
+              value={shopTypeSlug}
+              onChange={(e) => setShopTypeSlug(e.target.value as ShopTypeSlug)}
+              className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
+            >
+              {shopTypes.map((st) => (
+                <option key={st.id} value={st.slug}>
+                  {pick(st.name)}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-[#4b5378]">Default Storefront Language</label>
+            <select
+              value={defaultLanguage}
+              onChange={(e) => setDefaultLanguage(e.target.value as Locale)}
+              className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
+            >
+              <option value="km">ភាសាខ្មែរ (Khmer)</option>
+              <option value="en">English</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
             <label className="block text-xs font-semibold text-[#4b5378]">Shop Name (Khmer)</label>
             <input value={nameKm} onChange={(e) => setNameKm(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
           </div>
@@ -676,6 +731,61 @@ export const OwnerReportsAndLinkModule: React.FC<{
             <input value={nameEn} onChange={(e) => setNameEn(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
           </div>
         </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs font-semibold text-[#4b5378]">Description (Khmer)</label>
+            <textarea rows={2} value={descKm} onChange={(e) => setDescKm(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-xs text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-[#4b5378]">Description (English)</label>
+            <textarea rows={2} value={descEn} onChange={(e) => setDescEn(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-xs text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label className="block text-xs font-semibold text-[#4b5378]">Logo Monogram</label>
+            <input maxLength={3} value={logoText} onChange={(e) => setLogoText(e.target.value.toUpperCase())} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 font-mono uppercase text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
+          </div>
+          <div className="sm:col-span-2">
+            <label className="block text-xs font-semibold text-[#4b5378]">Storefront Banner Image URL</label>
+            <div className="mt-1 flex gap-2">
+              <input value={bannerUrl} onChange={(e) => setBannerUrl(e.target.value)} placeholder="/src/assets/images/..." className="flex-1 rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-xs text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
+              <label className="soft-btn-secondary inline-flex cursor-pointer items-center gap-1 rounded-xl px-3 py-2 text-xs font-semibold shrink-0">
+                <Upload className="h-3.5 w-3.5" />
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const reader = new FileReader();
+                    reader.onload = () => setBannerUrl(String(reader.result || ''));
+                    reader.readAsDataURL(file);
+                  }}
+                  className="hidden"
+                />
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label className="block text-xs font-semibold text-[#4b5378]">Phone</label>
+            <input value={phone} onChange={(e) => setPhone(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-[#4b5378]">Telegram Handle</label>
+            <input value={telegramHandle} onChange={(e) => setTelegramHandle(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-[#4b5378]">Address</label>
+            <input value={address} onChange={(e) => setAddress(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
+          </div>
+        </div>
+
         <div>
           <label className="block text-xs font-semibold text-[#4b5378]">Unique Public Slug</label>
           <input value={slugInput} onChange={(e) => setSlugInput(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 font-mono text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
