@@ -69,6 +69,100 @@ interface PublicTrackSummary {
   exchangeRate: number;
 }
 
+async function waitForBackendHealth(maxWaitMs = 2500): Promise<boolean> {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    try {
+      const healthRes = await fetch('/api/health', {cache: 'no-store'});
+      const contentType = (healthRes.headers.get('content-type') || '').toLowerCase();
+      if (healthRes.ok && contentType.includes('application/json')) {
+        const parsed = (await healthRes.json()) as {ok?: boolean};
+        if (parsed.ok) return true;
+      }
+    } catch {
+      // Backend still restarting
+    }
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  return false;
+}
+
+async function fetchApiJson<T extends {error?: string}>(
+  url: string,
+  init: RequestInit,
+): Promise<{
+  ok: boolean;
+  status: number;
+  data: T;
+  networkError?: boolean;
+}> {
+  let lastStatus = 0;
+  let lastNetworkError = false;
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const res = await fetch(url, init);
+      lastStatus = res.status;
+      lastNetworkError = false;
+      const rawText = await res.text();
+      let parsed: T | null = null;
+      if (rawText) {
+        try {
+          parsed = JSON.parse(rawText) as T;
+        } catch {
+          parsed = null;
+        }
+      } else if (res.ok) {
+        parsed = {} as T;
+      }
+
+      if (parsed !== null) {
+        return {ok: res.ok, status: res.status, data: parsed};
+      }
+
+      // Nginx intercepts upstream 502/503/504 during dev/server restart and redirects POST to
+      // static /warmup.html, which returns 405 Not Allowed HTML. Poll /api/health and retry.
+      const isTransientProxyWarmup =
+        res.status === 405 || res.status === 502 || res.status === 503 || res.status === 504;
+      if (isTransientProxyWarmup && attempt < 3) {
+        await waitForBackendHealth(1800);
+        continue;
+      }
+
+      if (res.status === 405) {
+        const backendAlive = await waitForBackendHealth(800);
+        const msg = backendAlive
+          ? 'Server was briefly restarting (405). Please click again to continue.'
+          : 'API server is unavailable on this URL (405). Open the live app URL or restart the server.';
+        return {ok: false, status: res.status, data: {error: msg} as T};
+      }
+
+      return {
+        ok: false,
+        status: res.status,
+        data: {error: `Server returned unexpected response (${res.status}). Please try again.`} as T,
+      };
+    } catch {
+      lastNetworkError = true;
+      if (attempt < 3) {
+        await waitForBackendHealth(1500);
+        continue;
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    status: lastStatus,
+    networkError: lastNetworkError,
+    data: {
+      error: lastNetworkError
+        ? 'Cannot connect to server right now. Please refresh and try again.'
+        : `Server did not respond (${lastStatus || 'timeout'}). Please try again.`,
+    } as T,
+  };
+}
+
 interface AppContextValue {
   workspace: WorkspaceView;
   setWorkspace: (view: WorkspaceView) => void;
@@ -674,91 +768,82 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
 
   // Owner Authentication Actions
   const loginShopOwner: AppContextValue['loginShopOwner'] = async (username, passcode) => {
-    try {
-      const res = await fetch('/api/owner/auth/login', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({username, passcode}),
-      });
-      const data = (await res.json()) as {
-        ok?: boolean;
-        token?: string;
-        profile?: Profile;
-        shop?: Shop;
-        error?: string;
-      };
-      if (!res.ok || !data.token) {
-        return {ok: false, error: data.error || 'Invalid credentials.'};
-      }
-      ownerBearerTokenRef.current = data.token;
-      setOwnerBearerToken(data.token);
-      setOwnerRecoveryCode(null);
-      await hydrateOwnerWorkspace(data.token);
-      pushToast('success', `Signed in as @${data.profile?.username || username}.`);
-      return {ok: true};
-    } catch {
-      return {ok: false, error: 'Unable to reach authentication server.'};
+    const result = await fetchApiJson<{
+      ok?: boolean;
+      token?: string;
+      profile?: Profile;
+      shop?: Shop;
+      error?: string;
+    }>('/api/owner/auth/login', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({username, passcode}),
+    });
+    if (!result.ok || !result.data.token) {
+      return {ok: false, error: result.data.error || 'Invalid credentials.'};
     }
+    ownerBearerTokenRef.current = result.data.token;
+    setOwnerBearerToken(result.data.token);
+    setOwnerRecoveryCode(null);
+    await hydrateOwnerWorkspace(result.data.token);
+    pushToast('success', `Signed in as @${result.data.profile?.username || username}.`);
+    return {ok: true};
   };
 
   const authenticateTelegramWebApp: AppContextValue['authenticateTelegramWebApp'] = async (
     initData,
     options,
   ) => {
-    try {
-      const res = await fetch('/api/owner/auth/telegram-webapp', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          initData,
-          checkOnly: options?.checkOnly === true,
-          shopTypeSlug: options?.shopTypeSlug,
-        }),
-      });
-      const data = (await res.json()) as {
-        ok?: boolean;
-        token?: string;
-        shop?: Shop;
-        isNewShop?: boolean;
-        alreadyBound?: boolean;
-        user?: {id: string; username?: string; firstName: string; lastName?: string};
-        error?: string;
-      };
-      if (!res.ok) {
-        return {ok: false, error: data.error || 'Telegram WebApp verification failed.'};
-      }
-      if (options?.checkOnly && !data.alreadyBound) {
-        return {
-          ok: true,
-          alreadyBound: false,
-          user: data.user,
-        };
-      }
-      if (!data.token) {
-        return {ok: false, error: data.error || 'Telegram WebApp verification failed.'};
-      }
-      ownerBearerTokenRef.current = data.token;
-      setOwnerBearerToken(data.token);
-      await Promise.all([
-        hydrateOwnerWorkspace(data.token),
-        refreshPublicBootstrap(),
-      ]);
-      pushToast(
-        'success',
-        data.isNewShop
-          ? `Shop "${data.shop?.name.en}" auto-created!`
-          : `Welcome back to ${data.shop?.name.en}!`,
-      );
+    const result = await fetchApiJson<{
+      ok?: boolean;
+      token?: string;
+      shop?: Shop;
+      isNewShop?: boolean;
+      alreadyBound?: boolean;
+      user?: {id: string; username?: string; firstName: string; lastName?: string};
+      error?: string;
+    }>('/api/owner/auth/telegram-webapp', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        initData,
+        checkOnly: options?.checkOnly === true,
+        shopTypeSlug: options?.shopTypeSlug,
+      }),
+    });
+    const data = result.data;
+    if (!result.ok) {
+      return {ok: false, error: data.error || 'Telegram WebApp verification failed.'};
+    }
+    if (options?.checkOnly && !data.alreadyBound) {
       return {
         ok: true,
-        shop: data.shop,
-        isNewShop: data.isNewShop,
-        alreadyBound: data.alreadyBound,
+        alreadyBound: false,
         user: data.user,
       };
-    } catch {
-      return {ok: false, error: 'Unable to verify Telegram WebApp session.'};
     }
+    if (!data.token) {
+      return {ok: false, error: data.error || 'Telegram WebApp verification failed.'};
+    }
+    ownerBearerTokenRef.current = data.token;
+    setOwnerBearerToken(data.token);
+    await Promise.all([
+      hydrateOwnerWorkspace(data.token),
+      refreshPublicBootstrap(),
+    ]);
+    pushToast(
+      'success',
+      data.isNewShop
+        ? `Shop "${data.shop?.name.en}" auto-created!`
+        : `Welcome back to ${data.shop?.name.en}!`,
+    );
+    return {
+      ok: true,
+      shop: data.shop,
+      isNewShop: data.isNewShop,
+      alreadyBound: data.alreadyBound,
+      user: data.user,
+    };
   };
 
   const autoContinueWithTelegram: AppContextValue['autoContinueWithTelegram'] = async (override) => {
@@ -812,125 +897,88 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       shopTypeSlug: override?.shopTypeSlug,
     };
 
-    let lastNetworkError = false;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const res = await fetch('/api/owner/auth/auto-create-shop', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify(payload),
-        });
+    const result = await fetchApiJson<{
+      ok?: boolean;
+      token?: string;
+      profile?: Profile;
+      shop?: Shop;
+      recoveryCode?: string;
+      isNewShop?: boolean;
+      error?: string;
+    }>('/api/owner/auth/auto-create-shop', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
 
-        const rawText = await res.text();
-        let data: {
-          ok?: boolean;
-          token?: string;
-          profile?: Profile;
-          shop?: Shop;
-          recoveryCode?: string;
-          isNewShop?: boolean;
-          error?: string;
-        } = {};
-        try {
-          data = rawText ? (JSON.parse(rawText) as typeof data) : {};
-        } catch {
-          if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < 2) {
-            await new Promise((r) => setTimeout(r, 500));
-            continue;
-          }
-          const msg = `Server returned unexpected response (${res.status}). Please try again.`;
-          pushToast('error', msg);
-          return {ok: false, error: msg};
-        }
-
-        if (!res.ok || !data.token || !data.shop || !data.profile) {
-          if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < 2) {
-            await new Promise((r) => setTimeout(r, 500));
-            continue;
-          }
-          const msg = data.error || `Could not auto-create shop (${res.status}).`;
-          pushToast('error', msg);
-          return {ok: false, error: msg};
-        }
-
-        ownerBearerTokenRef.current = data.token;
-        setOwnerBearerToken(data.token);
-        setOwnerProfile(data.profile);
-        setOwnerShopId(data.shop.id);
-        setOwnerRecoveryCode(data.recoveryCode || null);
-        setShops((prev) =>
-          prev.some((s) => s.id === data.shop!.id)
-            ? prev.map((s) => (s.id === data.shop!.id ? data.shop! : s))
-            : [data.shop!, ...prev],
-        );
-        setActiveStoreSlug(data.shop.slug);
-
-        try {
-          await Promise.all([
-            hydrateOwnerWorkspace(data.token),
-            refreshPublicBootstrap(),
-          ]);
-        } catch {
-          // Shop is already created and active; secondary refresh errors are non-fatal.
-        }
-
-        pushToast('success', `Shop "${data.shop.name.en}" auto-created!`);
-        return {
-          ok: true,
-          profile: data.profile,
-          shop: data.shop,
-          recoveryCode: data.recoveryCode,
-          isNewShop: true,
-        };
-      } catch {
-        lastNetworkError = true;
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 500));
-        }
-      }
+    const data = result.data;
+    if (!result.ok || !data.token || !data.shop || !data.profile) {
+      const msg = data.error || `Could not auto-create shop (${result.status || 'network'}).`;
+      pushToast('error', msg);
+      return {ok: false, error: msg};
     }
 
-    const fallbackMsg = lastNetworkError
-      ? 'Cannot connect to server right now. Please refresh and try again.'
-      : 'Could not auto-create shop.';
-    pushToast('error', fallbackMsg);
-    return {ok: false, error: fallbackMsg};
+    ownerBearerTokenRef.current = data.token;
+    setOwnerBearerToken(data.token);
+    setOwnerProfile(data.profile);
+    setOwnerShopId(data.shop.id);
+    setOwnerRecoveryCode(data.recoveryCode || null);
+    setShops((prev) =>
+      prev.some((s) => s.id === data.shop!.id)
+        ? prev.map((s) => (s.id === data.shop!.id ? data.shop! : s))
+        : [data.shop!, ...prev],
+    );
+    setActiveStoreSlug(data.shop.slug);
+
+    try {
+      await Promise.all([
+        hydrateOwnerWorkspace(data.token),
+        refreshPublicBootstrap(),
+      ]);
+    } catch {
+      // Shop is already created and active; secondary refresh errors are non-fatal.
+    }
+
+    pushToast('success', `Shop "${data.shop.name.en}" auto-created!`);
+    return {
+      ok: true,
+      profile: data.profile,
+      shop: data.shop,
+      recoveryCode: data.recoveryCode,
+      isNewShop: true,
+    };
   };
 
   const createShopFromWizard: AppContextValue['createShopFromWizard'] = async (shopInput, ownerMeta) => {
     if (!isOnline) {
       return {ok: false, error: 'Creating a shop requires an online connection for slug verification.'};
     }
-    try {
-      const res = await fetch('/api/owner/auth/create-shop-wizard', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          ...ownerMeta,
-          shop: shopInput,
-        }),
-      });
-      const data = (await res.json()) as {
-        ok?: boolean;
-        token?: string;
-        shop?: Shop;
-        error?: string;
-      };
-      if (!res.ok || !data.token || !data.shop) {
-        return {ok: false, error: data.error || 'Could not publish shop.'};
-      }
-      ownerBearerTokenRef.current = data.token;
-      setOwnerBearerToken(data.token);
-      setOwnerRecoveryCode(null);
-      await Promise.all([
-        hydrateOwnerWorkspace(data.token),
-        refreshPublicBootstrap(),
-      ]);
-      pushToast('success', 'Shop published successfully!');
-      return {ok: true, shop: data.shop};
-    } catch {
-      return {ok: false, error: 'Unable to reach server.'};
+    const result = await fetchApiJson<{
+      ok?: boolean;
+      token?: string;
+      shop?: Shop;
+      error?: string;
+    }>('/api/owner/auth/create-shop-wizard', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        ...ownerMeta,
+        shop: shopInput,
+      }),
+    });
+    const data = result.data;
+    if (!result.ok || !data.token || !data.shop) {
+      return {ok: false, error: data.error || 'Could not publish shop.'};
     }
+    ownerBearerTokenRef.current = data.token;
+    setOwnerBearerToken(data.token);
+    setOwnerRecoveryCode(null);
+    await Promise.all([
+      hydrateOwnerWorkspace(data.token),
+      refreshPublicBootstrap(),
+    ]);
+    pushToast('success', 'Shop published successfully!');
+    return {ok: true, shop: data.shop};
   };
 
   const changeOwnerPassword: AppContextValue['changeOwnerPassword'] = async (
@@ -1401,8 +1449,9 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       return {ok: false, error: 'Your cart is empty.'};
     }
 
-    try {
-      const res = await fetch('/api/public/orders', {
+    const result = await fetchApiJson<{ok?: boolean; order?: Order; error?: string}>(
+      '/api/public/orders',
+      {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
@@ -1413,22 +1462,20 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
             quantity: c.quantity,
           })),
         }),
-      });
-      const data = (await res.json()) as {ok?: boolean; order?: Order; error?: string};
-      if (!res.ok || !data.order) {
-        return {ok: false, error: data.error || 'Order submission failed.'};
-      }
-      setSharedOrder(data.order);
-      if (ownerBearerTokenRef.current && ownerShopId === input.shopId) {
-        await hydrateOwnerWorkspace(ownerBearerTokenRef.current);
-      } else {
-        await refreshPublicBootstrap();
-      }
-      await clearCart();
-      return {ok: true, order: data.order};
-    } catch {
-      return {ok: false, error: 'Unable to submit order to server.'};
+      },
+    );
+    const data = result.data;
+    if (!result.ok || !data.order) {
+      return {ok: false, error: data.error || 'Order submission failed.'};
     }
+    setSharedOrder(data.order);
+    if (ownerBearerTokenRef.current && ownerShopId === input.shopId) {
+      await hydrateOwnerWorkspace(ownerBearerTokenRef.current);
+    } else {
+      await refreshPublicBootstrap();
+    }
+    await clearCart();
+    return {ok: true, order: data.order};
   };
 
   const fetchSharedOrderByToken = useCallback(
@@ -1482,26 +1529,25 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     token,
     receiptImageData,
   ) => {
-    try {
-      const res = await fetch('/api/public/orders/upload-receipt', {
+    const result = await fetchApiJson<{ok?: boolean; order?: Order; error?: string}>(
+      '/api/public/orders/upload-receipt',
+      {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({shopSlug, orderNumber, token, receiptImageData}),
-      });
-      const data = (await res.json()) as {ok?: boolean; order?: Order; error?: string};
-      if (!res.ok || !data.order) {
-        pushToast('error', data.error || 'Could not upload receipt.');
-        return {ok: false, error: data.error};
-      }
-      setSharedOrder(data.order);
-      if (ownerBearerTokenRef.current && ownerShopId === data.order.shopId) {
-        setOrders((prev) => prev.map((o) => (o.id === data.order!.id ? data.order! : o)));
-      }
-      pushToast('success', 'Receipt uploaded! Pending shop owner verification.');
-      return {ok: true};
-    } catch {
-      return {ok: false, error: 'Unable to reach server.'};
+      },
+    );
+    const data = result.data;
+    if (!result.ok || !data.order) {
+      pushToast('error', data.error || 'Could not upload receipt.');
+      return {ok: false, error: data.error};
     }
+    setSharedOrder(data.order);
+    if (ownerBearerTokenRef.current && ownerShopId === data.order.shopId) {
+      setOrders((prev) => prev.map((o) => (o.id === data.order!.id ? data.order! : o)));
+    }
+    pushToast('success', 'Receipt uploaded! Pending shop owner verification.');
+    return {ok: true};
   };
 
   const trackOrderPublic: AppContextValue['trackOrderPublic'] = async (
@@ -1509,16 +1555,19 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     orderNumber,
     phoneOrToken,
   ) => {
-    try {
-      const res = await fetch('/api/public/orders/track', {
+    const result = await fetchApiJson<{ok?: boolean; error?: string; summary?: PublicTrackSummary}>(
+      '/api/public/orders/track',
+      {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({shopSlug, orderNumber, phoneOrToken}),
-      });
-      return (await res.json()) as {ok: boolean; error?: string; summary?: PublicTrackSummary};
-    } catch {
-      return {ok: false, error: 'Unable to reach tracking server.'};
-    }
+      },
+    );
+    return {
+      ok: Boolean(result.ok && result.data.ok),
+      error: result.data.error,
+      summary: result.data.summary,
+    };
   };
 
   // Owner Order & Notification Management
