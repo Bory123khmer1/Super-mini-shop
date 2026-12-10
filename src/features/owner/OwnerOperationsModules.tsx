@@ -4,10 +4,16 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  CreditCard,
   Download,
   ExternalLink,
+  Globe,
   KeyRound,
+  Lock,
+  MapPin,
+  Phone,
   Plus,
+  Power,
   Printer,
   QrCode,
   Send,
@@ -469,11 +475,14 @@ export const OwnerReportsAndLinkModule: React.FC<{
     planName?: string;
   } | null>(null);
 
-  // Owner Passcode Rotation state
+  // Owner Passcode Rotation & Settings UI state
   const [currentPass, setCurrentPass] = useState('');
   const [newPass, setNewPass] = useState('');
   const [confirmNewPass, setConfirmNewPass] = useState('');
   const [passUpdating, setPassUpdating] = useState(false);
+  const [savingShop, setSavingShop] = useState(false);
+  const [currencyInput, setCurrencyInput] = useState<Shop['currency']>(shop.currency);
+  const [settingsSubTab, setSettingsSubTab] = useState<'payments' | 'currency' | 'security'>('payments');
 
   // Telegram Mini App & Storefront QR Poster Generator state
   const [qrLinkTarget, setQrLinkTarget] = useState<'telegram' | 'web'>('telegram');
@@ -509,6 +518,7 @@ export const OwnerReportsAndLinkModule: React.FC<{
     setAdminLinkEnabled(shop.adminLinkEnabled !== false);
     setQrEnabled(shop.qrEnabled);
     setAutoSendTelegramOrderSummary(shop.autoSendTelegramOrderSummary !== false);
+    setCurrencyInput(shop.currency);
     setRate(shop.exchangeRate);
   }, [shop]);
 
@@ -1461,363 +1471,982 @@ export const OwnerReportsAndLinkModule: React.FC<{
     );
   }
 
-  // myShop or settings
+  // Shared helpers for myShop & settings
   const safeQrPreview = sanitizeSafeImageSrc(qrImageUrl);
+  const safeBannerPreview = sanitizeSafeImageSrc(bannerUrl);
+  const shopSub = subscriptions.find((s) => s.shopId === shop.id);
+  const activePlan = plans.find((p) => p.id === shopSub?.planId) || plans[0];
+  const subEndsMs = shopSub ? Date.parse(shopSub.endsAt) : NaN;
+  const subDaysLeft = Number.isFinite(subEndsMs)
+    ? Math.max(0, Math.ceil((subEndsMs - Date.now()) / 86_400_000))
+    : 0;
+  const isClosedByExpiry =
+    shop.disabledReason === 'subscription_expired' ||
+    shopSub?.status === 'expired' ||
+    (Number.isFinite(subEndsMs) && subEndsMs <= Date.now());
 
-  return (
-    <div className="max-w-2xl space-y-6">
-      <h2 className="text-xl font-bold text-[#1e2547]">
-        {section === 'myShop' ? 'My Shop Profile & Status' : 'Shop Currency, Admin Link & Payment QR Settings'}
-      </h2>
-      <form
-        onSubmit={async (e) => {
-          e.preventDefault();
-          const res = await updateShop(shop.id, {
-            shopTypeSlug,
-            name: {km: nameKm, en: nameEn},
-            description: {km: descKm, en: descEn},
-            logoText: logoText.trim().slice(0, 3).toUpperCase() || shop.logoText,
-            bannerUrl: bannerUrl.trim() || undefined,
-            defaultLanguage,
-            phone: phone.trim(),
-            telegramHandle: telegramHandle.trim(),
-            address: address.trim(),
-            slug: slugInput,
-            paymentQrBankName: bankName,
-            paymentQrAccountName: accName,
-            paymentQrImageUrl: qrImageUrl || undefined,
-            adminOrderLink: adminOrderLink.trim() ? normalizeAdminLink(adminOrderLink) : undefined,
-            codEnabled,
-            adminLinkEnabled,
-            qrEnabled,
-            autoSendTelegramOrderSummary,
-            exchangeRate: rate,
-          });
-          if (!res.ok && res.error) pushToast('error', res.error);
-        }}
-        className="soft-card p-6 space-y-5 text-sm"
-      >
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
-            <label className="block text-xs font-semibold text-[#4b5378]">Shop Type</label>
-            <select
-              value={shopTypeSlug}
-              onChange={(e) => setShopTypeSlug(e.target.value as ShopTypeSlug)}
-              className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
-            >
-              {shopTypes.map((st) => (
-                <option key={st.id} value={st.slug}>
-                  {pick(st.name)}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="block text-xs font-semibold text-[#4b5378]">Default Storefront Language</label>
-            <select
-              value={defaultLanguage}
-              onChange={(e) => setDefaultLanguage(e.target.value as Locale)}
-              className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
-            >
-              <option value="km">ភាសាខ្មែរ (Khmer)</option>
-              <option value="en">English</option>
-            </select>
-          </div>
-        </div>
+  const saveShopPatch = async (patch: Partial<Shop>) => {
+    setSavingShop(true);
+    const res = await updateShop(shop.id, patch);
+    setSavingShop(false);
+    if (!res.ok && res.error) {
+      pushToast('error', res.error);
+    }
+  };
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
-            <label className="block text-xs font-semibold text-[#4b5378]">Shop Name (Khmer)</label>
-            <input value={nameKm} onChange={(e) => setNameKm(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
-          </div>
-          <div>
-            <label className="block text-xs font-semibold text-[#4b5378]">Shop Name (English)</label>
-            <input value={nameEn} onChange={(e) => setNameEn(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
-            <label className="block text-xs font-semibold text-[#4b5378]">Description (Khmer)</label>
-            <textarea rows={2} value={descKm} onChange={(e) => setDescKm(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-xs text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
-          </div>
-          <div>
-            <label className="block text-xs font-semibold text-[#4b5378]">Description (English)</label>
-            <textarea rows={2} value={descEn} onChange={(e) => setDescEn(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-xs text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <div>
-            <label className="block text-xs font-semibold text-[#4b5378]">Logo Monogram</label>
-            <input maxLength={3} value={logoText} onChange={(e) => setLogoText(e.target.value.toUpperCase())} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 font-mono uppercase text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
-          </div>
-          <div className="sm:col-span-2">
-            <label className="block text-xs font-semibold text-[#4b5378]">Storefront Banner Image URL</label>
-            <div className="mt-1 flex gap-2">
-              <input value={bannerUrl} onChange={(e) => setBannerUrl(e.target.value)} placeholder="/src/assets/images/..." className="flex-1 rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-xs text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
-              <label className="soft-btn-secondary inline-flex cursor-pointer items-center gap-1 rounded-xl px-3 py-2 text-xs font-semibold shrink-0">
-                <Upload className="h-3.5 w-3.5" />
-                <input
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  onChange={async (e) => {
-                    const file = e.target.files?.[0];
-                    if (!file) return;
-                    const res = await readValidatedImageFile(file);
-                    if (!res.ok) {
-                      pushToast('error', res.error);
-                    } else {
-                      setBannerUrl(res.dataUrl);
-                    }
-                    e.target.value = '';
-                  }}
-                  className="hidden"
-                />
-              </label>
-            </div>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <div>
-            <label className="block text-xs font-semibold text-[#4b5378]">Phone</label>
-            <input value={phone} onChange={(e) => setPhone(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
-          </div>
-          <div>
-            <label className="block text-xs font-semibold text-[#4b5378]">Telegram Handle</label>
-            <input value={telegramHandle} onChange={(e) => setTelegramHandle(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
-          </div>
-          <div>
-            <label className="block text-xs font-semibold text-[#4b5378]">Address</label>
-            <input value={address} onChange={(e) => setAddress(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
-          </div>
-        </div>
-
-        <div>
-          <label className="block text-xs font-semibold text-[#4b5378]">Unique Public Slug</label>
-          <input value={slugInput} onChange={(e) => setSlugInput(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 font-mono text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
-        </div>
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <label className="block text-xs font-semibold text-[#4b5378]">Primary Currency</label>
-            <select
-              value={shop.currency}
-              onChange={(e) => void updateShop(shop.id, {currency: e.target.value as Shop['currency']})}
-              className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
-            >
-              <option value="USD">USD (Dual with KHR)</option>
-              <option value="KHR">KHR (Dual with USD)</option>
-            </select>
-          </div>
-          <div>
-            <label className="block text-xs font-semibold text-[#4b5378]">KHR per 1 USD</label>
-            <input type="number" value={rate} onChange={(e) => setRate(Number(e.target.value) || 4100)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 tabular-nums text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
-          </div>
-        </div>
-
-        {/* Payment Methods & Admin Order Link */}
-        <div className="rounded-2xl bg-[#f7f8ff] p-4 space-y-3">
-          <div className="text-xs font-bold text-[#1e2547]">Checkout Payment Methods</div>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
-            <label className="flex items-center gap-2 rounded-xl bg-white px-3 py-2.5 cursor-pointer">
-              <input type="checkbox" checked={codEnabled} onChange={(e) => setCodEnabled(e.target.checked)} className="accent-[#5b5fef]" />
-              <span className="font-semibold text-[#1e2547]">ទិញផ្ទាល់ (Direct / COD)</span>
-            </label>
-            <label className="flex items-center gap-2 rounded-xl bg-white px-3 py-2.5 cursor-pointer">
-              <input type="checkbox" checked={adminLinkEnabled} onChange={(e) => setAdminLinkEnabled(e.target.checked)} className="accent-[#5b5fef]" />
-              <span className="font-semibold text-[#1e2547]">ផ្ញើ Link ទៅ Admin</span>
-            </label>
-            <label className="flex items-center gap-2 rounded-xl bg-white px-3 py-2.5 cursor-pointer">
-              <input type="checkbox" checked={qrEnabled} onChange={(e) => setQrEnabled(e.target.checked)} className="accent-[#5b5fef]" />
-              <span className="font-semibold text-[#1e2547]">QR Payment</span>
-            </label>
-          </div>
-
-          <div>
-            <label className="block text-xs font-semibold text-[#4b5378]">
-              Admin Link for Orders (Telegram / Messenger / WhatsApp URL)
-            </label>
-            <input
-              value={adminOrderLink}
-              onChange={(e) => setAdminOrderLink(e.target.value)}
-              placeholder="https://t.me/your_admin_username"
-              className="mt-1 w-full rounded-xl bg-white px-3 py-2.5 text-xs font-mono text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
-            />
-            <p className="mt-1 text-[11px] text-[#7880a0]">
-              Customers choosing "ផ្ញើ Link ទៅ Admin" get a live Order Items link to send directly to this URL.
+  if (section === 'myShop') {
+    const selectedShopType = shopTypes.find((st) => st.slug === shopTypeSlug);
+    return (
+      <div className="space-y-6">
+        {/* Page Header */}
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="min-w-0">
+            <h2 className="text-xl font-extrabold tracking-tight text-[#1e2547]">
+              {isKm ? 'ព័ត៌មានហាង និងស្ថានភាព' : 'My Shop Profile & Status'}
+            </h2>
+            <p className="mt-1 text-xs text-[#6c7496]">
+              {isKm
+                ? 'កែសម្រួលឈ្មោះ រូបភាព ព័ត៌មានទំនាក់ទំនង និងពិនិត្យស្ថានភាពបើក/បិទហាងសាធារណៈរបស់អ្នក។'
+                : 'Manage your public shop identity, banner, contact details, and storefront availability.'}
             </p>
           </div>
-
-          <label className="flex items-start gap-2.5 rounded-xl bg-white px-3.5 py-3 cursor-pointer text-xs">
-            <input
-              type="checkbox"
-              checked={autoSendTelegramOrderSummary}
-              onChange={(e) => setAutoSendTelegramOrderSummary(e.target.checked)}
-              className="mt-0.5 accent-[#5b5fef]"
-            />
-            <div>
-              <div className="font-semibold text-[#1e2547]">
-                Prepare instant Telegram direct payment link & item summary on new orders
-              </div>
-              <div className="text-[11px] text-[#7880a0]">
-                Automatically generates a ready-to-send customer Telegram message with item breakdown and direct QR payment link whenever an order is created.
-              </div>
-            </div>
-          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard?.writeText(storefrontUrl);
+                pushToast('success', isKm ? 'បានចម្លងតំណហាងរួចរាល់!' : 'Storefront URL copied!');
+              }}
+              className="soft-btn-secondary inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold whitespace-nowrap"
+            >
+              <Copy className="h-3.5 w-3.5 text-[#544ee8]" />
+              {isKm ? 'ចម្លងតំណហាង' : 'Copy Link'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveStoreSlug(shop.slug);
+                window.location.hash = `#/shop/${shop.slug}`;
+                setWorkspace('storefront');
+              }}
+              className="soft-btn-primary inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-bold whitespace-nowrap"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              {isKm ? 'មើលហាងសាធារណៈ' : 'View Storefront'}
+            </button>
+          </div>
         </div>
 
-        {/* QR Payment Info & Admin QR Image Upload */}
-        <div className="rounded-2xl bg-[#f7f8ff] p-4 space-y-3">
-          <div className="text-xs font-bold text-[#1e2547]">QR Payment Image & Bank Details</div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-semibold text-[#4b5378]">QR Bank / Wallet</label>
-              <input value={bankName} onChange={(e) => setBankName(e.target.value)} className="mt-1 w-full rounded-xl bg-white px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-[#4b5378]">QR Account Holder</label>
-              <input value={accName} onChange={(e) => setAccName(e.target.value)} className="mt-1 w-full rounded-xl bg-white px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-xs font-semibold text-[#4b5378] mb-1.5">
-              Upload Admin QR Image (KHQR / Bank QR Photo)
-            </label>
-            <div className="flex flex-col sm:flex-row items-center gap-4 rounded-xl bg-white p-3.5">
-              <div className="h-28 w-24 shrink-0 overflow-hidden rounded-xl bg-[#f4f6ff] flex items-center justify-center">
-                {safeQrPreview ? (
-                  <img src={safeQrPreview} alt="Shop QR" className="h-full w-full object-contain" />
-                ) : (
-                  <QrCode className="h-8 w-8 text-[#8d95b5]" />
-                )}
-              </div>
-              <div className="flex-1 space-y-2 text-xs text-center sm:text-left">
-                <p className="text-[#7880a0]">
-                  Upload your ABA, Wing, ACLEDA, or Bakong KHQR image (PNG, JPG, WebP · max 2MB). Customers will scan this image during QR checkout and upload their receipt image.
+        {/* 2-Column Layout: Clean Profile Form (Left) + Live Preview & Status (Right) */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await saveShopPatch({
+                shopTypeSlug,
+                name: {km: nameKm.trim(), en: nameEn.trim()},
+                description: {km: descKm.trim(), en: descEn.trim()},
+                logoText: logoText.trim().slice(0, 3).toUpperCase() || shop.logoText,
+                bannerUrl: bannerUrl.trim() || undefined,
+                defaultLanguage,
+                phone: phone.trim(),
+                telegramHandle: telegramHandle.trim(),
+                address: address.trim(),
+                slug: slugInput.trim(),
+              });
+            }}
+            className="lg:col-span-8 soft-card p-5 sm:p-6 space-y-6 text-sm"
+          >
+            {/* Section 1: Basic Identity */}
+            <div className="space-y-4">
+              <div>
+                <h3 className="text-sm font-bold text-[#1e2547]">
+                  {isKm ? '១. អត្តសញ្ញាណហាង' : '1. Shop Identity'}
+                </h3>
+                <p className="text-xs text-[#7880a0]">
+                  {isKm ? 'ព័ត៌មានដែលបង្ហាញលើក្បាលទំព័រហាងដល់អតិថិជន' : 'Shown at the top of your public storefront'}
                 </p>
-                <div className="flex flex-wrap justify-center sm:justify-start gap-2">
-                  <label className="soft-btn-primary inline-flex cursor-pointer items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold">
-                    <Upload className="h-3.5 w-3.5" />
-                    {safeQrPreview ? 'Replace QR Image' : 'Upload QR Image'}
-                    <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handleQrImageUpload} className="hidden" />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-[#4b5378]">
+                    {isKm ? 'ឈ្មោះហាង (ភាសាខ្មែរ)' : 'Shop Name (Khmer)'}
                   </label>
-                  {safeQrPreview && (
-                    <button
-                      type="button"
-                      onClick={() => setQrImageUrl('')}
-                      className="soft-btn-secondary rounded-full px-3.5 py-1.5 text-xs font-semibold text-rose-600"
-                    >
-                      Remove Image
-                    </button>
+                  <input
+                    value={nameKm}
+                    onChange={(e) => setNameKm(e.target.value)}
+                    required
+                    className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#4b5378]">
+                    {isKm ? 'ឈ្មោះហាង (អង់គ្លេស)' : 'Shop Name (English)'}
+                  </label>
+                  <input
+                    value={nameEn}
+                    onChange={(e) => setNameEn(e.target.value)}
+                    required
+                    className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-[#4b5378]">
+                    {isKm ? 'ប្រភេទហាង' : 'Shop Category'}
+                  </label>
+                  <select
+                    value={shopTypeSlug}
+                    onChange={(e) => setShopTypeSlug(e.target.value as ShopTypeSlug)}
+                    className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                  >
+                    {shopTypes.map((st) => (
+                      <option key={st.id} value={st.slug}>
+                        {pick(st.name)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#4b5378]">
+                    {isKm ? 'ភាសាលំនាំដើមរបស់ហាង' : 'Default Storefront Language'}
+                  </label>
+                  <select
+                    value={defaultLanguage}
+                    onChange={(e) => setDefaultLanguage(e.target.value as Locale)}
+                    className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                  >
+                    <option value="km">ភាសាខ្មែរ (Khmer)</option>
+                    <option value="en">English</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-[#4b5378]">
+                    {isKm ? 'ការពិពណ៌នាខ្លី (ខ្មែរ)' : 'Short Description (Khmer)'}
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={descKm}
+                    onChange={(e) => setDescKm(e.target.value)}
+                    className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2 text-xs text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#4b5378]">
+                    {isKm ? 'ការពិពណ៌នាខ្លី (អង់គ្លេស)' : 'Short Description (English)'}
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={descEn}
+                    onChange={(e) => setDescEn(e.target.value)}
+                    className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2 text-xs text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Section 2: Branding & Cover Image */}
+            <div className="border-t border-[#eef0ff] pt-5 space-y-4">
+              <div>
+                <h3 className="text-sm font-bold text-[#1e2547]">
+                  {isKm ? '២. ឡូហ្គោ និងរូបភាពគម្របហាង' : '2. Logo & Storefront Banner'}
+                </h3>
+                <p className="text-xs text-[#7880a0]">
+                  {isKm ? 'បង្ហោះរូបភាព Banner (PNG/JPG/WebP <= 2MB) ឬបញ្ចូល URL' : 'Upload a cover image (PNG/JPG/WebP <= 2MB) or paste a URL'}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5 items-end">
+                <div className="sm:col-span-3">
+                  <label className="block text-xs font-semibold text-[#4b5378]">
+                    {isKm ? 'អក្សរឡូហ្គោ (1–3)' : 'Logo Letters (1–3)'}
+                  </label>
+                  <input
+                    maxLength={3}
+                    value={logoText}
+                    onChange={(e) => setLogoText(e.target.value.toUpperCase())}
+                    className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 font-mono font-bold uppercase text-center text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                  />
+                </div>
+                <div className="sm:col-span-9">
+                  <label className="block text-xs font-semibold text-[#4b5378]">
+                    {isKm ? 'រូបភាព Banner ហាង' : 'Storefront Banner Image'}
+                  </label>
+                  <div className="mt-1 flex flex-wrap sm:flex-nowrap gap-2">
+                    <input
+                      value={bannerUrl}
+                      onChange={(e) => setBannerUrl(e.target.value)}
+                      placeholder="/src/assets/images/..."
+                      className="min-w-0 flex-1 rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-xs text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                    />
+                    <label className="soft-btn-secondary inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-3.5 py-2.5 text-xs font-semibold shrink-0 whitespace-nowrap">
+                      <Upload className="h-3.5 w-3.5 text-[#544ee8]" />
+                      {isKm ? 'បង្ហោះរូប' : 'Upload'}
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          const res = await readValidatedImageFile(file);
+                          if (!res.ok) {
+                            pushToast('error', res.error);
+                          } else {
+                            setBannerUrl(res.dataUrl);
+                          }
+                          e.target.value = '';
+                        }}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Section 3: Contact & Public Slug */}
+            <div className="border-t border-[#eef0ff] pt-5 space-y-4">
+              <div>
+                <h3 className="text-sm font-bold text-[#1e2547]">
+                  {isKm ? '៣. ព័ត៌មានទំនាក់ទំនង និងតំណហាង' : '3. Contact & Public URL'}
+                </h3>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-[#4b5378]">
+                    {isKm ? 'លេខទូរស័ព្ទ' : 'Phone Number'}
+                  </label>
+                  <input
+                    value={phone}
+                    onChange={(e) => setPhone(e.target.value)}
+                    placeholder="012 345 678"
+                    className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#4b5378]">
+                    {isKm ? 'គណនី Telegram (@username)' : 'Telegram Handle'}
+                  </label>
+                  <input
+                    value={telegramHandle}
+                    onChange={(e) => setTelegramHandle(e.target.value)}
+                    placeholder="@your_shop"
+                    className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-[#4b5378]">
+                    {isKm ? 'អាសយដ្ឋានហាង' : 'Shop Address'}
+                  </label>
+                  <input
+                    value={address}
+                    onChange={(e) => setAddress(e.target.value)}
+                    placeholder={isKm ? 'ភ្នំពេញ...' : 'Phnom Penh...'}
+                    className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#4b5378]">
+                    {isKm ? 'តំណហាងសាធារណៈ (Slug)' : 'Public URL Slug'}
+                  </label>
+                  <div className="mt-1 flex items-center rounded-xl bg-[#f4f6ff] px-3 focus-within:ring-2 focus-within:ring-[#544ee8]/30">
+                    <span className="text-xs font-mono text-[#7880a0] shrink-0">/shop/</span>
+                    <input
+                      value={slugInput}
+                      onChange={(e) => setSlugInput(e.target.value)}
+                      className="w-full bg-transparent py-2.5 pl-1 font-mono text-sm text-[#1e2547] focus:outline-none"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="border-t border-[#eef0ff] pt-4 flex items-center justify-end gap-3">
+              <button
+                type="submit"
+                disabled={savingShop}
+                className="soft-btn-primary rounded-full px-6 py-2.5 text-xs font-bold disabled:opacity-50"
+              >
+                {savingShop
+                  ? isKm
+                    ? 'កំពុងរក្សាទុក...'
+                    : 'Saving...'
+                  : isKm
+                    ? 'រក្សាទុកព័ត៌មានហាង'
+                    : 'Save Shop Profile'}
+              </button>
+            </div>
+          </form>
+
+          {/* Right Column: Live Storefront Preview + Storefront Status */}
+          <div className="lg:col-span-4 space-y-5">
+            {/* Live Preview Card */}
+            <div className="soft-card overflow-hidden">
+              <div className="relative h-32 bg-gradient-to-br from-[#544ee8] to-[#7b78ff]">
+                {safeBannerPreview && (
+                  <img
+                    src={safeBannerPreview}
+                    alt={nameEn || nameKm || 'Shop banner'}
+                    referrerPolicy="no-referrer"
+                    className="h-full w-full object-cover"
+                  />
+                )}
+                <div className="absolute inset-0 bg-gradient-to-t from-[#1e2547]/70 via-[#1e2547]/20 to-transparent" />
+                <div className="absolute bottom-3 left-4 right-4 flex items-center gap-3">
+                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-white font-mono text-sm font-extrabold text-[#544ee8] shadow-sm">
+                    {(logoText || shop.logoText || 'SH').slice(0, 3).toUpperCase()}
+                  </div>
+                  <div className="min-w-0 text-white">
+                    <div className="text-sm font-bold truncate">
+                      {(isKm ? nameKm : nameEn) || nameKm || nameEn || 'Shop Name'}
+                    </div>
+                    <div className="text-[11px] text-white/85 truncate">
+                      {selectedShopType ? pick(selectedShopType.name) : shopTypeSlug} · /shop/{slugInput || shop.slug}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-4 space-y-3 text-xs">
+                <p className="text-[#4b5378] leading-relaxed">
+                  {(isKm ? descKm : descEn) ||
+                    descKm ||
+                    descEn ||
+                    (isKm ? 'មិនទាន់មានការពិពណ៌នាហាង។' : 'No shop description yet.')}
+                </p>
+                <div className="space-y-1.5 border-t border-[#eef0ff] pt-3 text-[#6c7496]">
+                  {phone && (
+                    <div className="flex items-center gap-2">
+                      <Phone className="h-3.5 w-3.5 text-[#544ee8] shrink-0" />
+                      <span className="tabular-nums truncate">{phone}</span>
+                    </div>
+                  )}
+                  {telegramHandle && (
+                    <div className="flex items-center gap-2">
+                      <Send className="h-3.5 w-3.5 text-[#544ee8] shrink-0" />
+                      <span className="truncate">{telegramHandle}</span>
+                    </div>
+                  )}
+                  {address && (
+                    <div className="flex items-center gap-2">
+                      <MapPin className="h-3.5 w-3.5 text-[#544ee8] shrink-0" />
+                      <span className="truncate">{address}</span>
+                    </div>
                   )}
                 </div>
               </div>
             </div>
+
+            {/* Storefront Status & Visibility Control */}
+            <div className="soft-card p-5 space-y-4 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-[#1e2547]">
+                  {isKm ? 'ស្ថានភាពហាងសាធារណៈ' : 'Storefront Status'}
+                </h3>
+                <StatusLabel
+                  tone={shop.status === 'active' ? 'emerald' : 'red'}
+                  label={
+                    shop.status === 'active'
+                      ? isKm
+                        ? 'កំពុងបើកលក់'
+                        : 'Live'
+                      : isClosedByExpiry
+                        ? isKm
+                          ? 'បិទ (ផុតកំណត់)'
+                          : 'Expired'
+                        : isKm
+                          ? 'បានបិទបណ្ដោះអាសន្ន'
+                          : 'Paused'
+                  }
+                />
+              </div>
+
+              <div className="space-y-1.5 text-[#6c7496] tabular-nums">
+                <div className="flex items-center justify-between">
+                  <span>{isKm ? 'គម្រោងសេវា' : 'Subscription'}</span>
+                  <strong className="text-[#1e2547]">{activePlan ? pick(activePlan.name) : '—'}</strong>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span>{isKm ? 'សុពលភាពនៅសល់' : 'Time Left'}</span>
+                  <strong className={isClosedByExpiry ? 'text-rose-600' : 'text-[#544ee8]'}>
+                    {isKm ? `${subDaysLeft} ថ្ងៃ` : `${subDaysLeft} days`}
+                  </strong>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span>{isKm ? 'ទំនិញសរុប' : 'Products'}</span>
+                  <strong className="text-[#1e2547]">{shopProducts.length}</strong>
+                </div>
+              </div>
+
+              {isClosedByExpiry ? (
+                <div className="rounded-xl bg-rose-50 border border-rose-200 p-3 text-rose-900 leading-relaxed">
+                  {isKm
+                    ? 'ហាងត្រូវបានបិទដោយស្វ័យប្រវត្តិដោយសារគម្រោងសេវាផុតកំណត់។ សូមចូលទៅផ្ទាំង Subscription ដើម្បីស្កេន QR បន្តគម្រោង។'
+                    : 'Your shop is auto-closed because your subscription expired. Renew in Subscription to reopen.'}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={savingShop}
+                  onClick={() =>
+                    void saveShopPatch({status: shop.status === 'active' ? 'disabled' : 'active'})
+                  }
+                  className={`w-full inline-flex items-center justify-center gap-1.5 rounded-full px-4 py-2.5 text-xs font-bold transition-colors disabled:opacity-50 ${
+                    shop.status === 'active'
+                      ? 'bg-rose-50 text-rose-700 hover:bg-rose-100'
+                      : 'soft-btn-primary'
+                  }`}
+                >
+                  <Power className="h-3.5 w-3.5" />
+                  {shop.status === 'active'
+                    ? isKm
+                      ? 'បិទហាងបណ្ដោះអាសន្ន'
+                      : 'Pause Storefront'
+                    : isKm
+                      ? 'បើកហាងដំណើរការវិញ'
+                      : 'Reopen Storefront'}
+                </button>
+              )}
+            </div>
           </div>
         </div>
+      </div>
+    );
+  }
 
-        <div className="flex items-center justify-between pt-2">
-          <button
-            type="button"
-            onClick={() => void updateShop(shop.id, {status: shop.status === 'active' ? 'disabled' : 'active'})}
-            className="soft-btn-secondary rounded-full px-4 py-2 text-xs font-semibold"
-          >
-            {shop.status === 'active' ? 'Disable Storefront' : 'Enable Storefront'}
-          </button>
-          <button type="submit" className="soft-btn-primary rounded-full px-5 py-2.5 text-xs font-semibold">
-            Save Changes
-          </button>
+  // section === 'settings'
+  const sampleDual = formatDualPrice(10, currencyInput, rate || 4100);
+
+  return (
+    <div className="space-y-6">
+      {/* Settings Header & Segmented Tabs */}
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h2 className="text-xl font-extrabold tracking-tight text-[#1e2547]">
+            {isKm ? 'ការកំណត់ហាង (Settings)' : 'Shop Settings'}
+          </h2>
+          <p className="mt-1 text-xs text-[#6c7496]">
+            {isKm
+              ? 'គ្រប់គ្រងវិធីបង់ប្រាក់, QR ទទួលប្រាក់, រូបិយប័ណ្ណ និងលេខសម្ងាត់ចូលគ្រប់គ្រងហាង។'
+              : 'Configure checkout payments, your bank QR, dual currency, and owner access passcode.'}
+          </p>
         </div>
-      </form>
 
-      {/* Owner Access Passcode Security */}
-      <form
-        onSubmit={async (e) => {
-          e.preventDefault();
-          if (newPass.trim().length < 6) {
-            pushToast('error', 'New passcode must be at least 6 characters.');
-            return;
-          }
-          if (newPass.trim() !== confirmNewPass.trim()) {
-            pushToast('error', 'New passcode confirmation does not match.');
-            return;
-          }
-          setPassUpdating(true);
-          const res = await changeOwnerPassword(currentPass.trim(), newPass.trim());
-          setPassUpdating(false);
-          if (!res.ok) {
-            pushToast('error', res.error || 'Could not update passcode.');
-            return;
-          }
-          setCurrentPass('');
-          setNewPass('');
-          setConfirmNewPass('');
-        }}
-        className="soft-card p-6 space-y-4 text-xs"
-      >
-        <div className="flex items-center gap-2.5">
-          <div className="soft-icon-tile p-2">
-            <KeyRound className="h-4 w-4 text-[#544ee8]" />
+        <div className="inline-flex items-center gap-1 rounded-2xl bg-white p-1 shadow-sm ring-1 ring-[#dfe3fb]">
+          {(
+            [
+              {
+                id: 'payments',
+                label: isKm ? 'ការទូទាត់ & QR' : 'Payments & QR',
+                icon: CreditCard,
+              },
+              {
+                id: 'currency',
+                label: isKm ? 'រូបិយប័ណ្ណ & ភាសា' : 'Currency & Locale',
+                icon: Globe,
+              },
+              {
+                id: 'security',
+                label: isKm ? 'សុវត្ថិភាព' : 'Security',
+                icon: Lock,
+              },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const active = settingsSubTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setSettingsSubTab(tab.id)}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all whitespace-nowrap ${
+                  active
+                    ? 'soft-btn-primary'
+                    : 'text-[#6c7496] hover:text-[#1e2547] hover:bg-[#f4f6ff]'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5 shrink-0" />
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Tab 1: Payments, Admin Order Link & Shop QR */}
+      {settingsSubTab === 'payments' && (
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            await saveShopPatch({
+              paymentQrBankName: bankName.trim(),
+              paymentQrAccountName: accName.trim(),
+              paymentQrImageUrl: qrImageUrl || undefined,
+              adminOrderLink: adminOrderLink.trim() ? normalizeAdminLink(adminOrderLink) : undefined,
+              codEnabled,
+              adminLinkEnabled,
+              qrEnabled,
+              autoSendTelegramOrderSummary,
+            });
+          }}
+          className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start"
+        >
+          {/* Left 7 cols: Checkout Methods & Telegram Order Link */}
+          <div className="lg:col-span-7 soft-card p-5 sm:p-6 space-y-5 text-xs">
+            <div>
+              <h3 className="text-sm font-bold text-[#1e2547]">
+                {isKm ? 'វិធីសាស្ត្រទូទាត់ពេលអតិថិជនបញ្ជាទិញ' : 'Customer Checkout Methods'}
+              </h3>
+              <p className="mt-0.5 text-[#7880a0]">
+                {isKm ? 'ជ្រើសរើសវិធីបង់ប្រាក់ដែលអតិថិជនអាចប្រើក្នុងហាងរបស់អ្នក' : 'Enable or disable checkout options shown to buyers'}
+              </p>
+            </div>
+
+            <div className="divide-y divide-[#eef0ff]">
+              <label className="flex items-start justify-between gap-4 py-3 cursor-pointer">
+                <div>
+                  <div className="text-sm font-bold text-[#1e2547]">
+                    {isKm ? 'ស្កេន QR បង់ប្រាក់ (KHQR / Bank QR)' : 'QR Payment (KHQR / Bank QR)'}
+                  </div>
+                  <div className="text-[#7880a0]">
+                    {isKm
+                      ? 'អតិថិជនស្កេន QR របស់ហាងអ្នក រួចបង្ហោះរូបវិក្កយបត្រដើម្បីផ្ទៀងផ្ទាត់'
+                      : 'Customers scan your shop QR and upload a transfer receipt'}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={qrEnabled}
+                  onChange={(e) => setQrEnabled(e.target.checked)}
+                  className="mt-1 h-4 w-4 accent-[#544ee8] shrink-0"
+                />
+              </label>
+
+              <label className="flex items-start justify-between gap-4 py-3 cursor-pointer">
+                <div>
+                  <div className="text-sm font-bold text-[#1e2547]">
+                    {isKm ? 'ផ្ញើ Link ការបញ្ជាទិញទៅ Admin' : 'Send Order Link to Admin'}
+                  </div>
+                  <div className="text-[#7880a0]">
+                    {isKm
+                      ? 'អតិថិជនទទួលបានតំណវិក្កយបត្រដើម្បីផ្ញើផ្ទាល់ទៅ Telegram / Messenger របស់អ្នក'
+                      : 'Buyers receive a live order link to send directly to your chat'}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={adminLinkEnabled}
+                  onChange={(e) => setAdminLinkEnabled(e.target.checked)}
+                  className="mt-1 h-4 w-4 accent-[#544ee8] shrink-0"
+                />
+              </label>
+
+              <label className="flex items-start justify-between gap-4 py-3 cursor-pointer">
+                <div>
+                  <div className="text-sm font-bold text-[#1e2547]">
+                    {isKm ? 'បង់ប្រាក់ពេលទទួលទំនិញ (Direct / COD)' : 'Cash on Delivery (Direct / COD)'}
+                  </div>
+                  <div className="text-[#7880a0]">
+                    {isKm
+                      ? 'អនុញ្ញាតឱ្យអតិថិជនបញ្ជាទិញ រួចបង់ប្រាក់ផ្ទាល់ពេលដឹកជញ្ជូនដល់'
+                      : 'Allow customers to pay cash when receiving their order'}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={codEnabled}
+                  onChange={(e) => setCodEnabled(e.target.checked)}
+                  className="mt-1 h-4 w-4 accent-[#544ee8] shrink-0"
+                />
+              </label>
+            </div>
+
+            <div className="border-t border-[#eef0ff] pt-4 space-y-3.5">
+              <div>
+                <label className="block font-semibold text-[#4b5378]">
+                  {isKm
+                    ? 'តំណទំនាក់ទំនង Admin (Telegram / Messenger / WhatsApp)'
+                    : 'Admin Order Chat Link (Telegram / Messenger / WhatsApp)'}
+                </label>
+                <input
+                  value={adminOrderLink}
+                  onChange={(e) => setAdminOrderLink(e.target.value)}
+                  placeholder="https://t.me/your_admin_username"
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 font-mono text-xs text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                />
+              </div>
+
+              <label className="flex items-start gap-2.5 rounded-xl bg-[#f4f6ff] p-3.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoSendTelegramOrderSummary}
+                  onChange={(e) => setAutoSendTelegramOrderSummary(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-[#544ee8] shrink-0"
+                />
+                <div>
+                  <div className="font-bold text-[#1e2547]">
+                    {isKm
+                      ? 'រៀបចំសារ Telegram និងតំណបង់ប្រាក់ដោយស្វ័យប្រវត្តិពេលមានការបញ្ជាទិញថ្មី'
+                      : 'Auto-prepare Telegram payment link & order summary on new orders'}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[#7880a0]">
+                    {isKm
+                      ? 'ជួយឱ្យអ្នកចុចផ្ញើវិក្កយបត្រ និងតំណបង់ប្រាក់ទៅអតិថិជនបានភ្លាមៗក្នុង ១ ចុច'
+                      : 'Lets you send an itemized invoice and QR payment link to buyers in one click.'}
+                  </div>
+                </div>
+              </label>
+            </div>
           </div>
+
+          {/* Right 5 cols: Shop Bank / KHQR Image */}
+          <div className="lg:col-span-5 soft-card p-5 sm:p-6 space-y-4 text-xs">
+            <div>
+              <h3 className="text-sm font-bold text-[#1e2547]">
+                {isKm ? 'រូបភាព QR ទទួលប្រាក់របស់ហាងអ្នក' : 'Your Shop Payment QR'}
+              </h3>
+              <p className="mt-0.5 text-[#7880a0]">
+                {isKm
+                  ? 'បង្ហាញជូនអតិថិជនស្កេនបង់ប្រាក់ពេលទិញទំនិញក្នុងហាងអ្នក'
+                  : 'Displayed to customers during QR checkout'}
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-[#f4f6ff] p-4 flex flex-col items-center text-center space-y-3">
+              <div className="h-44 w-44 overflow-hidden rounded-2xl bg-white p-2 ring-1 ring-[#dfe3fb] flex items-center justify-center">
+                {safeQrPreview ? (
+                  <img
+                    src={safeQrPreview}
+                    alt="Shop payment QR"
+                    referrerPolicy="no-referrer"
+                    className="h-full w-full object-contain rounded-xl"
+                  />
+                ) : (
+                  <div className="text-[#8d95b5] space-y-1.5">
+                    <QrCode className="h-10 w-10 mx-auto" />
+                    <div className="text-[11px]">{isKm ? 'មិនទាន់មានរូប QR' : 'No QR uploaded'}</div>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <label className="soft-btn-primary inline-flex cursor-pointer items-center gap-1.5 rounded-full px-4 py-2 font-semibold">
+                  <Upload className="h-3.5 w-3.5" />
+                  {safeQrPreview
+                    ? isKm
+                      ? 'ប្ដូររូប QR'
+                      : 'Replace QR'
+                    : isKm
+                      ? 'បង្ហោះរូប QR'
+                      : 'Upload QR'}
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={handleQrImageUpload}
+                    className="hidden"
+                  />
+                </label>
+                {safeQrPreview && (
+                  <button
+                    type="button"
+                    onClick={() => setQrImageUrl('')}
+                    className="soft-btn-secondary rounded-full px-3.5 py-2 font-semibold text-rose-600"
+                  >
+                    {isKm ? 'លុបរូប' : 'Remove'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block font-semibold text-[#4b5378]">
+                  {isKm ? 'ឈ្មោះធនាគារ / KHQR' : 'Bank / Wallet Name'}
+                </label>
+                <input
+                  value={bankName}
+                  onChange={(e) => setBankName(e.target.value)}
+                  placeholder="ABA / ACLEDA / Bakong KHQR"
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#4b5378]">
+                  {isKm ? 'ឈ្មោះម្ចាស់គណនី' : 'Account Holder Name'}
+                </label>
+                <input
+                  value={accName}
+                  onChange={(e) => setAccName(e.target.value)}
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={savingShop}
+              className="soft-btn-primary w-full rounded-full py-2.5 text-xs font-bold disabled:opacity-50"
+            >
+              {savingShop
+                ? isKm
+                  ? 'កំពុងរក្សាទុក...'
+                  : 'Saving...'
+                : isKm
+                  ? 'រក្សាទុកការកំណត់ការទូទាត់ & QR'
+                  : 'Save Payment & QR Settings'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Tab 2: Currency, Exchange Rate & Language */}
+      {settingsSubTab === 'currency' && (
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            await saveShopPatch({
+              currency: currencyInput,
+              exchangeRate: Math.max(100, Number(rate) || 4100),
+              defaultLanguage,
+              slug: slugInput.trim(),
+            });
+          }}
+          className="soft-card max-w-2xl p-5 sm:p-6 space-y-5 text-xs"
+        >
           <div>
-            <h3 className="text-sm font-bold text-[#1e2547]">Owner Access Passcode</h3>
-            <p className="text-[#7880a0]">
-              Update the scrypt-encrypted passcode used to sign into this Shop Owner Dashboard.
+            <h3 className="text-sm font-bold text-[#1e2547]">
+              {isKm ? 'រូបិយប័ណ្ណ អត្រាប្ដូរប្រាក់ និងភាសា' : 'Currency, Exchange Rate & Storefront Locale'}
+            </h3>
+            <p className="mt-0.5 text-[#7880a0]">
+              {isKm
+                ? 'កំណត់រូបិយប័ណ្ណចម្បង និងអត្រាគិតប្រាក់រៀលក្នុងហាងរបស់អ្នក'
+                : 'Choose how product prices and dual USD/KHR totals are displayed'}
             </p>
           </div>
-        </div>
 
-        {ownerRecoveryCode && (
-          <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-amber-900">
-            Active temporary recovery code: <code className="font-mono font-bold">{ownerRecoveryCode}</code> — paste it as your current passcode to replace it with your own memorable passcode.
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block font-semibold text-[#4b5378]">
+                {isKm ? 'រូបិយប័ណ្ណចម្បង' : 'Primary Currency'}
+              </label>
+              <select
+                value={currencyInput}
+                onChange={(e) => setCurrencyInput(e.target.value as Shop['currency'])}
+                className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+              >
+                <option value="USD">USD ($ · បង្ហាញគូជាមួយរៀល)</option>
+                <option value="KHR">KHR (៛ · បង្ហាញគូជាមួយដុល្លារ)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-semibold text-[#4b5378]">
+                {isKm ? 'អត្រាប្ដូរប្រាក់ (រៀល / 1 USD)' : 'Exchange Rate (KHR per 1 USD)'}
+              </label>
+              <input
+                type="number"
+                min={100}
+                value={rate}
+                onChange={(e) => setRate(Number(e.target.value) || 4100)}
+                className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm font-bold tabular-nums text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+              />
+            </div>
           </div>
-        )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <div>
-            <label className="block font-semibold text-[#4b5378]">Current Passcode</label>
-            <input
-              type="password"
-              value={currentPass}
-              onChange={(e) => setCurrentPass(e.target.value)}
-              required
-              className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm text-[#1e2547] focus:outline-none"
-            />
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-[#f4f6ff] px-4 py-3">
+            <div className="text-[#4b5378]">
+              {isKm ? 'ឧទាហរណ៍បង្ហាញតម្លៃ $10៖ ' : 'Preview ($10 item): '}
+              <strong className="text-[#1e2547] tabular-nums">{sampleDual.primary}</strong>{' '}
+              <span className="text-[#7880a0] tabular-nums">({sampleDual.secondary})</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {[4000, 4050, 4100].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setRate(preset)}
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-bold tabular-nums transition-colors ${
+                    rate === preset
+                      ? 'bg-[#544ee8] text-white'
+                      : 'bg-white text-[#4b5378] hover:text-[#544ee8]'
+                  }`}
+                >
+                  {preset.toLocaleString()} ៛
+                </button>
+              ))}
+            </div>
           </div>
-          <div>
-            <label className="block font-semibold text-[#4b5378]">New Passcode (6+ chars)</label>
-            <input
-              type="password"
-              value={newPass}
-              onChange={(e) => setNewPass(e.target.value)}
-              required
-              className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm text-[#1e2547] focus:outline-none"
-            />
-          </div>
-          <div>
-            <label className="block font-semibold text-[#4b5378]">Confirm New</label>
-            <input
-              type="password"
-              value={confirmNewPass}
-              onChange={(e) => setConfirmNewPass(e.target.value)}
-              required
-              className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm text-[#1e2547] focus:outline-none"
-            />
-          </div>
-        </div>
 
-        <div className="flex justify-end">
-          <button
-            type="submit"
-            disabled={passUpdating}
-            className="soft-btn-secondary rounded-full px-5 py-2 text-xs font-semibold disabled:opacity-50"
-          >
-            {passUpdating ? 'Updating...' : 'Update Access Passcode'}
-          </button>
-        </div>
-      </form>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block font-semibold text-[#4b5378]">
+                {isKm ? 'ភាសាលំនាំដើមរបស់ហាង' : 'Default Storefront Language'}
+              </label>
+              <select
+                value={defaultLanguage}
+                onChange={(e) => setDefaultLanguage(e.target.value as Locale)}
+                className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+              >
+                <option value="km">ភាសាខ្មែរ (Khmer)</option>
+                <option value="en">English</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-semibold text-[#4b5378]">
+                {isKm ? 'តំណហាងសាធារណៈ (Slug)' : 'Public Shop Slug'}
+              </label>
+              <div className="mt-1 flex items-center rounded-xl bg-[#f4f6ff] px-3 focus-within:ring-2 focus-within:ring-[#544ee8]/30">
+                <span className="font-mono text-[#7880a0] shrink-0">/shop/</span>
+                <input
+                  value={slugInput}
+                  onChange={(e) => setSlugInput(e.target.value)}
+                  className="w-full bg-transparent py-2.5 pl-1 font-mono text-sm text-[#1e2547] focus:outline-none"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="border-t border-[#eef0ff] pt-4 flex justify-end">
+            <button
+              type="submit"
+              disabled={savingShop}
+              className="soft-btn-primary rounded-full px-6 py-2.5 text-xs font-bold disabled:opacity-50"
+            >
+              {savingShop
+                ? isKm
+                  ? 'កំពុងរក្សាទុក...'
+                  : 'Saving...'
+                : isKm
+                  ? 'រក្សាទុកការកំណត់'
+                  : 'Save Currency Settings'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Tab 3: Owner Access Passcode Security */}
+      {settingsSubTab === 'security' && (
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (newPass.trim().length < 6) {
+              pushToast(
+                'error',
+                isKm ? 'លេខសម្ងាត់ថ្មីត្រូវមានយ៉ាងតិច ៦ តួអក្សរ។' : 'New passcode must be at least 6 characters.',
+              );
+              return;
+            }
+            if (newPass.trim() !== confirmNewPass.trim()) {
+              pushToast(
+                'error',
+                isKm ? 'ការបញ្ជាក់លេខសម្ងាត់ថ្មីមិនដូចគ្នាទេ។' : 'New passcode confirmation does not match.',
+              );
+              return;
+            }
+            setPassUpdating(true);
+            const res = await changeOwnerPassword(currentPass.trim(), newPass.trim());
+            setPassUpdating(false);
+            if (!res.ok) {
+              pushToast('error', res.error || 'Could not update passcode.');
+              return;
+            }
+            setCurrentPass('');
+            setNewPass('');
+            setConfirmNewPass('');
+          }}
+          className="soft-card max-w-2xl p-5 sm:p-6 space-y-5 text-xs"
+        >
+          <div className="flex items-start gap-3">
+            <div className="soft-icon-tile p-2.5 shrink-0">
+              <KeyRound className="h-4 w-4 text-[#544ee8]" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-[#1e2547]">
+                {isKm ? 'ប្ដូរលេខសម្ងាត់ម្ចាស់ហាង (Owner Passcode)' : 'Owner Access Passcode'}
+              </h3>
+              <p className="mt-0.5 text-[#7880a0]">
+                {isKm
+                  ? 'ប្ដូរលេខសម្ងាត់សម្រាប់ចូលប្រើផ្ទាំងគ្រប់គ្រងហាង (រក្សាទុកដោយការអ៊ិនគ្រីបសុវត្ថិភាព)។'
+                  : 'Update the encrypted passcode used to sign into your Shop Owner Dashboard.'}
+              </p>
+            </div>
+          </div>
+
+          {ownerRecoveryCode && (
+            <div className="rounded-xl bg-amber-50 border border-amber-200 p-3.5 text-amber-900 leading-relaxed">
+              {isKm ? 'កូដបណ្ដោះអាសន្នបច្ចុប្បន្ន៖ ' : 'Active temporary recovery code: '}
+              <code className="font-mono font-bold">{ownerRecoveryCode}</code>
+              {isKm
+                ? ' — បញ្ចូលកូដនេះនៅប្រអប់ "លេខសម្ងាត់បច្ចុប្បន្ន" ដើម្បីប្ដូរទៅលេខសម្ងាត់ផ្ទាល់ខ្លួនរបស់អ្នក។'
+                : ' — paste this as your current passcode to replace it with your own.'}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+            <div>
+              <label className="block font-semibold text-[#4b5378]">
+                {isKm ? 'លេខសម្ងាត់បច្ចុប្បន្ន' : 'Current Passcode'}
+              </label>
+              <input
+                type="password"
+                value={currentPass}
+                onChange={(e) => setCurrentPass(e.target.value)}
+                required
+                className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-[#4b5378]">
+                {isKm ? 'លេខសម្ងាត់ថ្មី (៦+ តួ)' : 'New Passcode (6+ chars)'}
+              </label>
+              <input
+                type="password"
+                value={newPass}
+                onChange={(e) => setNewPass(e.target.value)}
+                required
+                className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-[#4b5378]">
+                {isKm ? 'បញ្ជាក់លេខសម្ងាត់ថ្មី' : 'Confirm New Passcode'}
+              </label>
+              <input
+                type="password"
+                value={confirmNewPass}
+                onChange={(e) => setConfirmNewPass(e.target.value)}
+                required
+                className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+              />
+            </div>
+          </div>
+
+          <div className="border-t border-[#eef0ff] pt-4 flex justify-end">
+            <button
+              type="submit"
+              disabled={passUpdating}
+              className="soft-btn-primary rounded-full px-6 py-2.5 text-xs font-bold disabled:opacity-50"
+            >
+              {passUpdating
+                ? isKm
+                  ? 'កំពុងប្ដូរ...'
+                  : 'Updating...'
+                : isKm
+                  ? 'ប្ដូរលេខសម្ងាត់'
+                  : 'Update Access Passcode'}
+            </button>
+          </div>
+        </form>
+      )}
     </div>
   );
 };
