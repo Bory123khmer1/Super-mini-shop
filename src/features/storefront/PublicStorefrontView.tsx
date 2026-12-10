@@ -26,6 +26,7 @@ import {SyncBar} from '../../components/common/SyncBar';
 import {EmptyState, LanguageToggle, SafeImage, StatusLabel} from '../../components/common/UIPrimitives';
 import {useTranslation} from '../../i18n';
 import {buildAdminOrderMessage, buildAdminSendHref, buildOrderShareUrl} from '../../lib/orderLink';
+import {readValidatedImageFile, sanitizeSafeHref, sanitizeSafeImageSrc} from '../../lib/sanitize';
 import {useApp} from '../../stores/AppContext';
 import type {Order, PaymentMethod, Product} from '../../types';
 
@@ -35,18 +36,19 @@ export const PublicStorefrontView: React.FC = () => {
   const {t, pick, formatDualPrice, formatDate} = useTranslation();
   const {
     shops,
-    orders,
+    bootstrapLoading,
     activeStoreSlug,
     setActiveStoreSlug,
     sharedOrderRef,
     setSharedOrderRef,
+    sharedOrder,
+    sharedOrderLoading,
     setWorkspace,
     categories,
     products,
     banners,
     shippingMethods,
     deliveryZones,
-    coupons,
     shopTypes,
     cart,
     addToCart,
@@ -56,6 +58,7 @@ export const PublicStorefrontView: React.FC = () => {
     pendingCartAddition,
     confirmCartShopSwitch,
     dismissCartShopSwitch,
+    validateCouponPublic,
     submitGuestOrder,
     uploadOrderReceipt,
     trackOrderPublic,
@@ -81,40 +84,48 @@ export const PublicStorefrontView: React.FC = () => {
   const [notes, setNotes] = useState('');
   const [shippingMethodId, setShippingMethodId] = useState('');
   const [couponCode, setCouponCode] = useState('');
+  const [couponDiscount, setCouponDiscount] = useState(0);
+  const [couponFeedback, setCouponFeedback] = useState<string | null>(null);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('qr');
   const [receiptData, setReceiptData] = useState<string>('');
   const [receiptFileName, setReceiptFileName] = useState<string>('');
   const [qrZoomOpen, setQrZoomOpen] = useState(false);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
+  const [submittingOrder, setSubmittingOrder] = useState(false);
   const [confirmedOrder, setConfirmedOrder] = useState<Order | null>(null);
   const [idempotencyKey, setIdempotencyKey] = useState(() => `chk-${crypto.randomUUID()}`);
 
   // Tracking state
   const [trackOrderNum, setTrackOrderNum] = useState('');
   const [trackVerifier, setTrackVerifier] = useState('');
-  const [trackResult, setTrackResult] = useState<ReturnType<typeof trackOrderPublic> | null>(null);
+  const [trackingLoading, setTrackingLoading] = useState(false);
+  const [trackResult, setTrackResult] = useState<Awaited<ReturnType<typeof trackOrderPublic>> | null>(null);
 
   const shop = useMemo(
-    () => shops.find((s) => s.slug === activeStoreSlug) || shops[0],
+    () =>
+      shops.find((s) => s.slug === activeStoreSlug) ||
+      shops.find((s) => s.status === 'active') ||
+      shops[0],
     [shops, activeStoreSlug],
   );
 
   // Switch to shared ordered-items page automatically when opened via #/shop/:slug/order/:orderNumber?token=...
   useEffect(() => {
-    if (sharedOrderRef && sharedOrderRef.shopSlug === shop.slug) {
+    if (sharedOrderRef && (!shop || sharedOrderRef.shopSlug === shop.slug)) {
       setSubView('order_share');
     }
-  }, [sharedOrderRef, shop.slug]);
+  }, [sharedOrderRef, shop]);
 
   // Ensure selected payment method is enabled for the active shop
-  const isDirectEnabled = shop.codEnabled;
-  const isAdminLinkEnabled = shop.adminLinkEnabled !== false;
-  const isQrEnabled = shop.qrEnabled;
+  const isDirectEnabled = shop?.codEnabled ?? false;
+  const isAdminLinkEnabled = shop ? shop.adminLinkEnabled !== false : false;
+  const isQrEnabled = shop?.qrEnabled ?? false;
   const resolvedAdminLink =
-    shop.adminOrderLink?.trim() ||
-    (shop.telegramHandle ? `https://t.me/${shop.telegramHandle.replace(/^@/, '')}` : '');
+    shop?.adminOrderLink?.trim() ||
+    (shop?.telegramHandle ? `https://t.me/${shop.telegramHandle.replace(/^@/, '')}` : '');
 
   useEffect(() => {
+    if (!shop) return;
     if (paymentMethod === 'qr' && !isQrEnabled) {
       if (isAdminLinkEnabled) setPaymentMethod('admin_link');
       else if (isDirectEnabled) setPaymentMethod('cod');
@@ -125,43 +136,31 @@ export const PublicStorefrontView: React.FC = () => {
       if (isQrEnabled) setPaymentMethod('qr');
       else if (isAdminLinkEnabled) setPaymentMethod('admin_link');
     }
-  }, [paymentMethod, isQrEnabled, isAdminLinkEnabled, isDirectEnabled]);
+  }, [shop, paymentMethod, isQrEnabled, isAdminLinkEnabled, isDirectEnabled]);
 
-  const sharedOrder = useMemo(() => {
-    if (!sharedOrderRef) return null;
-    return (
-      orders.find(
-        (o) =>
-          o.shopId === shop.id &&
-          o.orderNumber.toLowerCase() === sharedOrderRef.orderNumber.toLowerCase() &&
-          (!sharedOrderRef.token ||
-            o.trackingToken.toLowerCase() === sharedOrderRef.token.toLowerCase()),
-      ) || null
-    );
-  }, [orders, sharedOrderRef, shop.id]);
   const shopType = useMemo(
-    () => shopTypes.find((st) => st.slug === shop.shopTypeSlug),
+    () => (shop ? shopTypes.find((st) => st.slug === shop.shopTypeSlug) : undefined),
     [shopTypes, shop],
   );
   const shopCategories = useMemo(
-    () => categories.filter((c) => c.shopId === shop.id && c.active),
-    [categories, shop.id],
+    () => (shop ? categories.filter((c) => c.shopId === shop.id && c.active) : []),
+    [categories, shop],
   );
   const shopProducts = useMemo(
-    () => products.filter((p) => p.shopId === shop.id && p.status === 'active'),
-    [products, shop.id],
+    () => (shop ? products.filter((p) => p.shopId === shop.id && p.status === 'active') : []),
+    [products, shop],
   );
   const shopBanners = useMemo(
-    () => banners.filter((b) => b.shopId === shop.id && b.active),
-    [banners, shop.id],
+    () => (shop ? banners.filter((b) => b.shopId === shop.id && b.active) : []),
+    [banners, shop],
   );
   const shopShipMethods = useMemo(
-    () => shippingMethods.filter((m) => m.shopId === shop.id && m.active),
-    [shippingMethods, shop.id],
+    () => (shop ? shippingMethods.filter((m) => m.shopId === shop.id && m.active) : []),
+    [shippingMethods, shop],
   );
   const shopZones = useMemo(
-    () => deliveryZones.filter((z) => z.shopId === shop.id && z.active),
-    [deliveryZones, shop.id],
+    () => (shop ? deliveryZones.filter((z) => z.shopId === shop.id && z.active) : []),
+    [deliveryZones, shop],
   );
 
   const filteredProducts = useMemo(() => {
@@ -183,8 +182,8 @@ export const PublicStorefrontView: React.FC = () => {
   );
 
   const shopCartItems = useMemo(
-    () => cart.filter((c) => c.shopId === shop.id),
-    [cart, shop.id],
+    () => (shop ? cart.filter((c) => c.shopId === shop.id) : []),
+    [cart, shop],
   );
   const cartCount = shopCartItems.reduce((s, c) => s + c.quantity, 0);
   const cartSubtotal = shopCartItems.reduce((s, c) => s + c.unitPrice * c.quantity, 0);
@@ -195,18 +194,69 @@ export const PublicStorefrontView: React.FC = () => {
   const estimatedShipping =
     selectedMethod?.type === 'pickup' ? 0 : (matchedZone?.fee ?? selectedMethod?.baseFee ?? 0);
 
-  const previewCoupon = useMemo(() => {
-    if (!couponCode.trim()) return null;
-    const c = coupons.find(
-      (x) => x.shopId === shop.id && x.code === couponCode.trim().toUpperCase() && x.active,
-    );
-    if (!c || cartSubtotal < c.minOrderAmount) return null;
-    return c.discountType === 'percentage'
-      ? Number(((cartSubtotal * c.discountValue) / 100).toFixed(2))
-      : Math.min(cartSubtotal, c.discountValue);
-  }, [couponCode, coupons, shop.id, cartSubtotal]);
+  useEffect(() => {
+    const trimmed = couponCode.trim();
+    if (!shop?.id || !trimmed || cartSubtotal <= 0) {
+      setCouponDiscount(0);
+      setCouponFeedback(null);
+      return;
+    }
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void validateCouponPublic(shop.id, trimmed, cartSubtotal).then((res) => {
+        if (!active) return;
+        if (res.valid) {
+          setCouponDiscount(res.discountAmount);
+          setCouponFeedback(`Applied ${res.code || trimmed.toUpperCase()} (-$${res.discountAmount.toFixed(2)})`);
+        } else {
+          setCouponDiscount(0);
+          setCouponFeedback(res.error || 'Coupon not eligible.');
+        }
+      });
+    }, 350);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [couponCode, cartSubtotal, shop?.id, validateCouponPublic]);
 
-  const estimatedTotal = Math.max(0, cartSubtotal + estimatedShipping - (previewCoupon || 0));
+  const estimatedTotal = Math.max(0, cartSubtotal + estimatedShipping - couponDiscount);
+
+  if (!shop) {
+    if (bootstrapLoading) {
+      return (
+        <div className="min-h-screen bg-[#eceffd] flex items-center justify-center p-6">
+          <div className="soft-card p-6 text-sm font-semibold text-[#4b5378]">
+            Loading storefront catalog...
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div className="min-h-screen bg-[#eceffd] flex flex-col">
+        <div className="p-6">
+          <button
+            type="button"
+            onClick={() => setWorkspace('hub')}
+            className="soft-btn-secondary rounded-full px-4 py-2 text-xs font-semibold"
+          >
+            ← Back to Workspace Hub
+          </button>
+        </div>
+        <div className="m-auto max-w-md px-6">
+          <EmptyState
+            title="No Active Storefront Available"
+            description="Create or activate a shop in the Onboarding Wizard to launch a public storefront."
+            actionLabel="Return to Hub"
+            onAction={() => setWorkspace('hub')}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  const safeQrImg = sanitizeSafeImageSrc(shop.paymentQrImageUrl);
+  const safeReceiptPreview = sanitizeSafeImageSrc(receiptData);
 
   const openDetail = (p: Product) => {
     setDetailProduct(p);
@@ -242,13 +292,16 @@ export const PublicStorefrontView: React.FC = () => {
     setCartOpen(true);
   };
 
-  const handleReceiptFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleReceiptFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const res = await readValidatedImageFile(file);
+    if (!res.ok) {
+      pushToast('error', res.error);
+      return;
+    }
     setReceiptFileName(file.name);
-    const reader = new FileReader();
-    reader.onload = () => setReceiptData(String(reader.result || ''));
-    reader.readAsDataURL(file);
+    setReceiptData(res.dataUrl);
   };
 
   const openOrderSharePage = (order: Order) => {
@@ -262,6 +315,7 @@ export const PublicStorefrontView: React.FC = () => {
 
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingOrder) return;
     setCheckoutError(null);
     if (!customerName.trim() || !customerPhone.trim() || !deliveryAddress.trim()) {
       setCheckoutError('Please complete your name, phone number, and delivery address.');
@@ -271,31 +325,38 @@ export const PublicStorefrontView: React.FC = () => {
       setCheckoutError('Please upload your bank transfer / KHQR receipt image.');
       return;
     }
-    const res = await submitGuestOrder({
-      shopId: shop.id,
-      customerName,
-      customerPhone,
-      customerTelegram: customerTelegram.trim() || undefined,
-      deliveryAddress,
-      province,
-      district,
-      notes,
-      shippingMethodId: selectedMethod?.id || '',
-      couponCode: couponCode.trim() || undefined,
-      paymentMethod,
-      receiptImageData: receiptData || undefined,
-      idempotencyKey,
-    });
-    if (!res.ok) {
-      setCheckoutError(res.error || 'Checkout failed.');
-      return;
+    setSubmittingOrder(true);
+    try {
+      const res = await submitGuestOrder({
+        shopId: shop.id,
+        customerName,
+        customerPhone,
+        customerTelegram: customerTelegram.trim() || undefined,
+        deliveryAddress,
+        province,
+        district,
+        notes,
+        shippingMethodId: selectedMethod?.id || '',
+        couponCode: couponCode.trim() || undefined,
+        paymentMethod,
+        receiptImageData: receiptData || undefined,
+        idempotencyKey,
+      });
+      if (!res.ok) {
+        setCheckoutError(res.error || 'Checkout failed.');
+        return;
+      }
+      setConfirmedOrder(res.order || null);
+      setIdempotencyKey(`chk-${crypto.randomUUID()}`);
+      setReceiptData('');
+      setReceiptFileName('');
+      setCouponCode('');
+      setCouponDiscount(0);
+      setCouponFeedback(null);
+      setCustomerTelegram('');
+    } finally {
+      setSubmittingOrder(false);
     }
-    setConfirmedOrder(res.order || null);
-    setIdempotencyKey(`chk-${crypto.randomUUID()}`);
-    setReceiptData('');
-    setReceiptFileName('');
-    setCouponCode('');
-    setCustomerTelegram('');
   };
 
   if (shop.status !== 'active') {
@@ -393,11 +454,13 @@ export const PublicStorefrontView: React.FC = () => {
               }}
               className="soft-card-sm px-2.5 py-1 font-mono text-xs font-semibold text-[#544ee8] focus:outline-none"
             >
-              {shops.map((s) => (
-                <option key={s.id} value={s.slug}>
-                  {s.slug} ({s.currency})
-                </option>
-              ))}
+              {shops
+                .filter((s) => s.status === 'active' || s.id === shop.id)
+                .map((s) => (
+                  <option key={s.id} value={s.slug}>
+                    {s.slug} ({s.currency})
+                  </option>
+                ))}
             </select>
             <span aria-hidden="true">·</span>
             <span className="font-medium">{shopType ? pick(shopType.name) : shop.shopTypeSlug}</span>
@@ -643,7 +706,7 @@ export const PublicStorefrontView: React.FC = () => {
                 confirmedOrder.trackingToken,
               );
               const adminMsg = buildAdminOrderMessage(shop, confirmedOrder, orderShareUrl);
-              const adminSendHref = buildAdminSendHref(resolvedAdminLink, adminMsg);
+              const safeAdminSendHref = sanitizeSafeHref(buildAdminSendHref(resolvedAdminLink, adminMsg));
               return (
                 <div className="soft-card p-6 sm:p-8 text-center space-y-5">
                   <div className="soft-icon-tile mx-auto flex h-12 w-12 items-center justify-center">
@@ -713,9 +776,9 @@ export const PublicStorefrontView: React.FC = () => {
                   </p>
 
                   <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
-                    {resolvedAdminLink && (
+                    {resolvedAdminLink && safeAdminSendHref !== '#' && (
                       <a
-                        href={adminSendHref}
+                        href={safeAdminSendHref}
                         target="_blank"
                         rel="noopener noreferrer"
                         onClick={() => {
@@ -912,9 +975,9 @@ export const PublicStorefrontView: React.FC = () => {
                               className="soft-card-sm bg-white p-2.5 hover:scale-[1.02] transition-transform"
                               title="Click to enlarge Admin QR image"
                             >
-                              {shop.paymentQrImageUrl ? (
+                              {safeQrImg ? (
                                 <img
-                                  src={shop.paymentQrImageUrl}
+                                  src={safeQrImg}
                                   alt={t('store.adminQrImage')}
                                   className="h-44 w-40 rounded-xl object-contain"
                                 />
@@ -931,7 +994,7 @@ export const PublicStorefrontView: React.FC = () => {
                               <div className="font-bold text-[#544ee8] tabular-nums">
                                 Amount: {formatDualPrice(estimatedTotal, shop.currency, shop.exchangeRate).primary} ({formatDualPrice(estimatedTotal, shop.currency, shop.exchangeRate).secondary})
                               </div>
-                              {shop.paymentQrImageUrl && (
+                              {safeQrImg && (
                                 <div className="pt-1 flex flex-wrap justify-center sm:justify-start gap-2">
                                   <button
                                     type="button"
@@ -941,7 +1004,7 @@ export const PublicStorefrontView: React.FC = () => {
                                     Zoom QR
                                   </button>
                                   <a
-                                    href={shop.paymentQrImageUrl}
+                                    href={sanitizeSafeHref(safeQrImg)}
                                     download={`${shop.slug}-payment-qr.png`}
                                     className="soft-btn-secondary inline-flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold"
                                   >
@@ -956,7 +1019,7 @@ export const PublicStorefrontView: React.FC = () => {
                             <label className="block text-xs font-semibold text-[#4b5378] mb-1.5">
                               {t('store.uploadReceipt')} *
                             </label>
-                            {receiptData ? (
+                            {safeReceiptPreview ? (
                               <div className="rounded-2xl bg-white p-3.5 space-y-2.5 shadow-xs">
                                 <div className="flex items-center justify-between gap-2 text-xs">
                                   <span className="font-semibold text-[#1e2547] truncate">
@@ -965,7 +1028,7 @@ export const PublicStorefrontView: React.FC = () => {
                                   <div className="flex items-center gap-2 shrink-0">
                                     <label className="cursor-pointer font-semibold text-[#544ee8] hover:underline">
                                       Change
-                                      <input type="file" accept="image/*" onChange={handleReceiptFile} className="hidden" />
+                                      <input type="file" accept="image/png,image/jpeg,image/webp" onChange={(e) => void handleReceiptFile(e)} className="hidden" />
                                     </label>
                                     <button
                                       type="button"
@@ -980,7 +1043,7 @@ export const PublicStorefrontView: React.FC = () => {
                                   </div>
                                 </div>
                                 <img
-                                  src={receiptData}
+                                  src={safeReceiptPreview}
                                   alt="Uploaded payment receipt"
                                   className="max-h-56 w-full rounded-xl object-contain bg-[#f4f6ff]"
                                 />
@@ -989,8 +1052,8 @@ export const PublicStorefrontView: React.FC = () => {
                               <label className="flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-2xl border-2 border-dashed border-[#c7cdf0] bg-white px-4 py-5 text-xs font-semibold text-[#544ee8] hover:border-[#5b5fef]">
                                 <Upload className="h-5 w-5" />
                                 <span>{t('store.uploadReceipt')}</span>
-                                <span className="text-[11px] font-normal text-[#8d95b5]">PNG, JPG, WEBP receipt screenshot</span>
-                                <input type="file" accept="image/*" onChange={handleReceiptFile} className="hidden" />
+                                <span className="text-[11px] font-normal text-[#8d95b5]">PNG, JPG, WEBP up to 2 MB</span>
+                                <input type="file" accept="image/png,image/jpeg,image/webp" onChange={(e) => void handleReceiptFile(e)} className="hidden" />
                               </label>
                             )}
                           </div>
@@ -1028,6 +1091,11 @@ export const PublicStorefrontView: React.FC = () => {
                         placeholder="Enter coupon code"
                         className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-xs font-mono uppercase text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
                       />
+                      {couponFeedback && (
+                        <div className={`mt-1 text-[11px] font-medium ${couponDiscount > 0 ? 'text-emerald-700' : 'text-[#7880a0]'}`}>
+                          {couponFeedback}
+                        </div>
+                      )}
                     </div>
 
                     <div className="space-y-1.5 border-t border-[#eef0ff] pt-3 text-xs tabular-nums">
@@ -1039,10 +1107,10 @@ export const PublicStorefrontView: React.FC = () => {
                         <span>{t('store.shippingFee')}</span>
                         <span>${estimatedShipping.toFixed(2)}</span>
                       </div>
-                      {previewCoupon ? (
+                      {couponDiscount > 0 ? (
                         <div className="flex justify-between font-semibold text-[#544ee8]">
                           <span>{t('store.discount')}</span>
-                          <span>-${previewCoupon.toFixed(2)}</span>
+                          <span>-${couponDiscount.toFixed(2)}</span>
                         </div>
                       ) : null}
                       <div className="flex justify-between pt-2 border-t border-[#eef0ff] text-sm font-bold text-[#1e2547]">
@@ -1058,10 +1126,14 @@ export const PublicStorefrontView: React.FC = () => {
 
                     <button
                       type="submit"
-                      disabled={!isOnline || shopCartItems.length === 0}
+                      disabled={!isOnline || shopCartItems.length === 0 || submittingOrder}
                       className="soft-btn-primary w-full rounded-full py-3.5 text-xs font-bold uppercase tracking-wider disabled:opacity-40"
                     >
-                      {isOnline ? t('store.placeOrder') : t('common.offlineBlocked')}
+                      {!isOnline
+                        ? t('common.offlineBlocked')
+                        : submittingOrder
+                          ? 'Placing Order...'
+                          : t('store.placeOrder')}
                     </button>
                     <button
                       type="button"
@@ -1091,7 +1163,11 @@ export const PublicStorefrontView: React.FC = () => {
               <ArrowLeft className="h-3.5 w-3.5" /> Back to {pick(shop.name)}
             </button>
 
-            {!sharedOrder ? (
+            {sharedOrderLoading && !sharedOrder ? (
+              <div className="soft-card p-6 text-center text-sm font-semibold text-[#4b5378]">
+                Loading verified order details...
+              </div>
+            ) : !sharedOrder ? (
               <EmptyState
                 title="Order Link Not Found"
                 description="Check the order number and verification token in your link, or track your order below."
@@ -1105,7 +1181,8 @@ export const PublicStorefrontView: React.FC = () => {
                 sharedOrder.trackingToken,
               );
               const adminMsg = buildAdminOrderMessage(shop, sharedOrder, shareUrl);
-              const adminHref = buildAdminSendHref(resolvedAdminLink, adminMsg);
+              const safeAdminHref = sanitizeSafeHref(buildAdminSendHref(resolvedAdminLink, adminMsg));
+              const safeSharedReceipt = sanitizeSafeImageSrc(sharedOrder.receiptImageData);
               const dualTotal = formatDualPrice(sharedOrder.total, shop.currency, shop.exchangeRate);
 
               return (
@@ -1229,11 +1306,11 @@ export const PublicStorefrontView: React.FC = () => {
                     </div>
                   </div>
 
-                  {sharedOrder.receiptImageData && sharedOrder.receiptImageData.startsWith('data:image') && (
+                  {safeSharedReceipt && (
                     <div className="rounded-2xl bg-[#f4f6ff] p-4 text-xs space-y-2">
                       <div className="font-bold text-[#1e2547]">Uploaded Payment Receipt</div>
                       <img
-                        src={sharedOrder.receiptImageData}
+                        src={safeSharedReceipt}
                         alt="Uploaded payment receipt"
                         className="max-h-60 rounded-xl bg-white object-contain"
                       />
@@ -1263,9 +1340,9 @@ export const PublicStorefrontView: React.FC = () => {
                           className="soft-card-sm bg-white p-2.5 hover:scale-[1.02] transition-transform shrink-0"
                           title="Click to enlarge QR image"
                         >
-                          {shop.paymentQrImageUrl ? (
+                          {safeQrImg ? (
                             <img
-                              src={shop.paymentQrImageUrl}
+                              src={safeQrImg}
                               alt={t('store.adminQrImage')}
                               className="h-36 w-32 rounded-xl object-contain"
                             />
@@ -1286,19 +1363,21 @@ export const PublicStorefrontView: React.FC = () => {
                             <span>{sharedOrder.receiptImageData ? 'Replace Payment Receipt' : t('store.uploadReceipt')}</span>
                             <input
                               type="file"
-                              accept="image/*"
-                              onChange={(e) => {
+                              accept="image/png,image/jpeg,image/webp"
+                              onChange={async (e) => {
                                 const file = e.target.files?.[0];
                                 if (!file) return;
-                                const reader = new FileReader();
-                                reader.onload = () => {
-                                  const dataUrl = String(reader.result || '');
-                                  if (dataUrl) {
-                                    uploadOrderReceipt(sharedOrder.id, dataUrl);
-                                    pushToast('success', 'Receipt uploaded! Waiting for owner verification.');
-                                  }
-                                };
-                                reader.readAsDataURL(file);
+                                const imgRes = await readValidatedImageFile(file);
+                                if (!imgRes.ok) {
+                                  pushToast('error', imgRes.error);
+                                  return;
+                                }
+                                await uploadOrderReceipt(
+                                  shop.slug,
+                                  sharedOrder.orderNumber,
+                                  sharedOrderRef?.token || sharedOrder.trackingToken,
+                                  imgRes.dataUrl,
+                                );
                               }}
                               className="hidden"
                             />
@@ -1309,9 +1388,9 @@ export const PublicStorefrontView: React.FC = () => {
                   )}
 
                   <div className="flex flex-wrap items-center gap-3 pt-1">
-                    {resolvedAdminLink && (
+                    {resolvedAdminLink && safeAdminHref !== '#' && (
                       <a
-                        href={adminHref}
+                        href={safeAdminHref}
                         target="_blank"
                         rel="noopener noreferrer"
                         onClick={() => {
@@ -1354,9 +1433,15 @@ export const PublicStorefrontView: React.FC = () => {
             </button>
 
             <form
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
-                setTrackResult(trackOrderPublic(shop.slug, trackOrderNum, trackVerifier));
+                setTrackingLoading(true);
+                try {
+                  const result = await trackOrderPublic(shop.slug, trackOrderNum, trackVerifier);
+                  setTrackResult(result);
+                } finally {
+                  setTrackingLoading(false);
+                }
               }}
               className="soft-card p-6 space-y-4"
             >
@@ -1388,9 +1473,10 @@ export const PublicStorefrontView: React.FC = () => {
               </div>
               <button
                 type="submit"
-                className="soft-btn-primary w-full rounded-full py-3 text-xs font-semibold"
+                disabled={trackingLoading}
+                className="soft-btn-primary w-full rounded-full py-3 text-xs font-semibold disabled:opacity-50"
               >
-                Verify & Track Order
+                {trackingLoading ? 'Checking Server...' : 'Verify & Track Order'}
               </button>
             </form>
 
@@ -1447,8 +1533,8 @@ export const PublicStorefrontView: React.FC = () => {
               </button>
             </div>
             <div className="rounded-2xl bg-[#f4f6ff] p-4 flex justify-center">
-              {shop.paymentQrImageUrl ? (
-                <img src={shop.paymentQrImageUrl} alt={t('store.adminQrImage')} className="max-h-80 w-full rounded-xl object-contain bg-white" />
+              {safeQrImg ? (
+                <img src={safeQrImg} alt={t('store.adminQrImage')} className="max-h-80 w-full rounded-xl object-contain bg-white" />
               ) : (
                 <QRCodeSVG value={shop.paymentQrPayload} size={220} bgColor="#FFFFFF" fgColor="#1E2547" />
               )}

@@ -4,7 +4,6 @@ export function useOnlineStatus() {
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
-  const [simulatedOffline, setSimulatedOffline] = useState<boolean>(false);
 
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
@@ -20,9 +19,7 @@ export function useOnlineStatus() {
   }, []);
 
   return {
-    isOnline: isOnline && !simulatedOffline,
+    isOnline,
     browserOnline: isOnline,
-    simulatedOffline,
-    setSimulatedOffline,
   };
 }

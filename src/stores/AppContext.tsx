@@ -1,24 +1,4 @@
 import React, {createContext, useCallback, useContext, useEffect, useMemo, useRef, useState} from 'react';
-import {
-  DEMO_ADMIN_LOGS,
-  DEMO_BANNERS,
-  DEMO_CATEGORIES,
-  DEMO_COUPONS,
-  DEMO_CUSTOMERS,
-  DEMO_DELIVERY_ZONES,
-  DEMO_NOTIFICATIONS,
-  DEMO_ORDERS,
-  DEMO_PLATFORM_PAYMENTS,
-  DEMO_PLANS,
-  DEMO_PRODUCTS,
-  DEMO_PROFILES,
-  DEMO_SHIPPING_METHODS,
-  DEMO_SHOPS,
-  DEMO_SHOP_TYPES,
-  DEMO_STOCK_MOVEMENTS,
-  DEMO_SUBSCRIPTIONS,
-  DEMO_TICKETS,
-} from '../data/demoSeed';
 import {useOnlineStatus} from '../hooks/useOnlineStatus';
 import {
   cachePublicCatalog,
@@ -27,6 +7,7 @@ import {
   clearPrivateScopedData,
   deleteSyncOperation,
   getLastSyncTimestamp,
+  loadCachedCatalog,
   loadCartItems,
   loadProductDrafts,
   loadSyncOperations,
@@ -35,11 +16,6 @@ import {
   saveCartItems,
   saveProductDraft,
 } from '../lib/indexedDb';
-import {
-  buildCustomerPaymentTelegramMessage,
-  buildCustomerTelegramSendHref,
-  buildOrderShareUrl,
-} from '../lib/orderLink';
 import {runSyncQueue} from '../lib/syncEngine';
 import type {
   AdminBootstrapStatus,
@@ -53,6 +29,7 @@ import type {
   NotificationItem,
   Order,
   OrderStatus,
+  OwnerDirectoryEntry,
   PaymentMethod,
   PlatformPayment,
   Product,
@@ -65,23 +42,41 @@ import type {
   SubscriptionPlan,
   SupportTicket,
   SyncOperation,
+  SystemSettings,
   WorkspaceView,
 } from '../types';
-
-const VALID_ORDER_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
-  Pending: ['Confirmed', 'Cancelled'],
-  Confirmed: ['Processing', 'Cancelled'],
-  Processing: ['Shipped', 'Cancelled'],
-  Shipped: ['Delivered', 'Refunded'],
-  Delivered: ['Refunded'],
-  Cancelled: [],
-  Refunded: [],
-};
 
 interface ToastMessage {
   id: string;
   type: 'success' | 'error' | 'info';
   message: string;
+}
+
+const GUEST_PROFILE: Profile = {
+  id: 'guest',
+  telegramUserId: '',
+  username: 'guest',
+  firstName: 'Guest',
+  role: 'customer',
+  createdAt: '',
+};
+
+const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
+  botUsername: '@SuperMiniShopBot',
+  defaultExchangeRate: 4100,
+  rateLimitPerMin: 20,
+};
+
+interface PublicTrackSummary {
+  orderNumber: string;
+  shopName: Shop['name'];
+  status: OrderStatus;
+  paymentStatus: Order['paymentStatus'];
+  createdAt: string;
+  itemsSummary: string;
+  total: number;
+  currency: Shop['currency'];
+  exchangeRate: number;
 }
 
 interface AppContextValue {
@@ -91,30 +86,52 @@ interface AppContextValue {
   setActiveStoreSlug: (slug: string) => void;
   sharedOrderRef: {shopSlug: string; orderNumber: string; token?: string; pay?: boolean} | null;
   setSharedOrderRef: (ref: {shopSlug: string; orderNumber: string; token?: string; pay?: boolean} | null) => void;
+  sharedOrder: Order | null;
+  sharedOrderLoading: boolean;
+  fetchSharedOrderByToken: (shopSlug: string, orderNumber: string, token: string) => Promise<Order | null>;
   ownerInitialTab: string | null;
   setOwnerInitialTab: (tab: string | null) => void;
+
+  // Bootstrap & Public Data
+  bootstrapLoading: boolean;
+  refreshPublicBootstrap: () => Promise<void>;
+  systemSettings: SystemSettings;
+
+  // Owner Auth & Profile (in-memory Bearer token only)
   currentProfile: Profile;
-  switchProfile: (profileId: string) => Promise<void>;
-  registerTelegramUser: (payload: {
-    telegramUserId: string;
-    username: string;
-    firstName: string;
-    lastName?: string;
-    phone?: string;
-  }) => {profile: Profile; existingShop?: Shop};
+  ownerVerified: boolean;
+  ownerDirectory: OwnerDirectoryEntry[];
+  ownerRecoveryCode: string | null;
+  clearOwnerRecoveryCode: () => void;
+  refreshOwnerDirectory: () => Promise<void>;
+  loginShopOwner: (username: string, passcode: string) => Promise<{ok: boolean; error?: string}>;
+  claimStarterShopOwner: (shopId: string, passcode: string) => Promise<{ok: boolean; error?: string}>;
+  authenticateTelegramWebApp: (initData: string) => Promise<{ok: boolean; error?: string; shop?: Shop}>;
   autoContinueWithTelegram: (override?: {
     telegramUserId?: string;
     username?: string;
     firstName?: string;
     lastName?: string;
     phone?: string;
+    passcode?: string;
     shopTypeSlug?: Shop['shopTypeSlug'];
-  }) => {profile: Profile; shop: Shop; isNewShop: boolean};
+  }) => Promise<{ok: boolean; error?: string; profile?: Profile; shop?: Shop; isNewShop?: boolean; recoveryCode?: string}>;
+  createShopFromWizard: (
+    shopInput: Omit<Shop, 'id' | 'ownerId' | 'subscriptionId' | 'createdAt'>,
+    ownerMeta: {
+      telegramUserId: string;
+      username: string;
+      firstName: string;
+      lastName?: string;
+      phone?: string;
+      passcode: string;
+    },
+  ) => Promise<{ok: boolean; error?: string; shop?: Shop}>;
+  changeOwnerPassword: (currentPasscode: string, newPasscode: string) => Promise<{ok: boolean; error?: string}>;
+  logoutShopOwner: (returnToHub?: boolean) => Promise<void>;
 
   // Connectivity & Sync
   isOnline: boolean;
-  simulatedOffline: boolean;
-  setSimulatedOffline: (val: boolean) => void;
   syncOutbox: SyncOperation[];
   lastSyncedAt: string | null;
   isSyncing: boolean;
@@ -123,7 +140,6 @@ interface AppContextValue {
 
   // Core Data
   shopTypes: ShopTypeConfig[];
-  setShopTypes: React.Dispatch<React.SetStateAction<ShopTypeConfig[]>>;
   profiles: Profile[];
   shops: Shop[];
   currentOwnerShop: Shop | undefined;
@@ -156,15 +172,9 @@ interface AppContextValue {
   removeFromCart: (itemId: string) => Promise<void>;
   clearCart: () => Promise<void>;
 
-  // Actions
-  createShopFromWizard: (shopInput: Omit<Shop, 'id' | 'ownerId' | 'subscriptionId' | 'createdAt'>) => {
-    ok: boolean;
-    error?: string;
-    shop?: Shop;
-  };
-  updateShop: (shopId: string, patch: Partial<Shop>) => {ok: boolean; error?: string};
-  updateShopAdmin: (shopId: string, patch: Partial<Shop>) => {ok: boolean; error?: string};
-  saveProduct: (product: Product, forceOfflineDraft?: boolean) => Promise<void>;
+  // Owner & Storefront Actions
+  updateShop: (shopId: string, patch: Partial<Shop>) => Promise<{ok: boolean; error?: string}>;
+  saveProduct: (product: Product, forceOfflineDraft?: boolean) => Promise<{ok: boolean; error?: string}>;
   archiveProduct: (productId: string) => Promise<void>;
   duplicateProduct: (productId: string) => Promise<void>;
   adjustStock: (params: {
@@ -174,13 +184,18 @@ interface AppContextValue {
     delta: number;
     movementType: StockMovement['movementType'];
     reference: string;
-  }) => {ok: boolean; error?: string};
-  saveCategory: (cat: Category) => void;
-  deleteCategory: (id: string) => void;
-  saveCoupon: (coupon: Coupon) => void;
-  saveShippingMethod: (method: ShippingMethod) => void;
-  saveDeliveryZone: (zone: DeliveryZone) => void;
-  saveBanner: (banner: Banner) => void;
+  }) => Promise<{ok: boolean; error?: string}>;
+  saveCategory: (cat: Category) => Promise<void>;
+  deleteCategory: (id: string) => Promise<void>;
+  saveCoupon: (coupon: Coupon) => Promise<void>;
+  saveShippingMethod: (method: ShippingMethod) => Promise<void>;
+  saveDeliveryZone: (zone: DeliveryZone) => Promise<void>;
+  saveBanner: (banner: Banner) => Promise<void>;
+  validateCouponPublic: (
+    shopId: string,
+    code: string,
+    subtotal: number,
+  ) => Promise<{valid: boolean; discountAmount: number; code?: string; error?: string}>;
   submitGuestOrder: (input: {
     shopId: string;
     customerName: string;
@@ -196,34 +211,20 @@ interface AppContextValue {
     receiptImageData?: string;
     idempotencyKey: string;
   }) => Promise<{ok: boolean; error?: string; order?: Order}>;
-  transitionOrderStatus: (orderId: string, toStatus: OrderStatus, note?: string) => {ok: boolean; error?: string};
-  verifyOrderPayment: (orderId: string, decision: 'approved' | 'rejected' | 'cod_collected', note?: string) => void;
-  markOrderTelegramSent: (orderId: string, customerTelegram?: string) => void;
-  uploadOrderReceipt: (orderId: string, receiptImageData: string) => void;
-  trackOrderPublic: (shopSlug: string, orderNumber: string, phoneOrToken: string) => {
-    ok: boolean;
-    error?: string;
-    summary?: {
-      orderNumber: string;
-      shopName: Shop['name'];
-      status: OrderStatus;
-      paymentStatus: Order['paymentStatus'];
-      createdAt: string;
-      itemsSummary: string;
-      total: number;
-      currency: Shop['currency'];
-      exchangeRate: number;
-    };
-  };
-  submitSubscriptionPayment: (shopId: string, planId: string, receiptPreview: string) => void;
-  reviewPlatformPayment: (paymentId: string, decision: 'Paid' | 'Rejected', note?: string) => void;
-  toggleShopStatusAdmin: (shopId: string, status: Shop['status']) => void;
-  addSupportTicket: (shopId: string, subject: string, message: string) => void;
-  resolveTicketAdmin: (ticketId: string, reply: string) => void;
-  markNotificationRead: (id: string) => void;
-  simulateServerVersionBump: (productId: string) => void;
+  transitionOrderStatus: (orderId: string, toStatus: OrderStatus, note?: string) => Promise<{ok: boolean; error?: string}>;
+  verifyOrderPayment: (orderId: string, decision: 'approved' | 'rejected' | 'cod_collected', note?: string) => Promise<void>;
+  markOrderTelegramSent: (orderId: string, customerTelegram?: string) => Promise<void>;
+  uploadOrderReceipt: (shopSlug: string, orderNumber: string, token: string, receiptImageData: string) => Promise<{ok: boolean; error?: string}>;
+  trackOrderPublic: (
+    shopSlug: string,
+    orderNumber: string,
+    phoneOrToken: string,
+  ) => Promise<{ok: boolean; error?: string; summary?: PublicTrackSummary}>;
+  submitSubscriptionPayment: (shopId: string, planId: string, receiptPreview: string) => Promise<{ok: boolean; error?: string}>;
+  addSupportTicket: (shopId: string, subject: string, message: string) => Promise<void>;
+  markNotificationRead: (id: string) => Promise<void>;
 
-  // Super Admin Bootstrap Auth & Audit Logging
+  // Super Admin Actions
   adminVerified: boolean;
   adminSessionExpiresAt: string | null;
   adminBootstrapStatus: AdminBootstrapStatus | null;
@@ -231,6 +232,12 @@ interface AppContextValue {
   claimAdminBootstrap: (passcode: string, actorName?: string) => Promise<{ok: boolean; error?: string}>;
   verifyAdminBootstrap: (passcode: string) => Promise<{ok: boolean; error?: string}>;
   lockAdminConsole: (returnToHub?: boolean) => Promise<void>;
+  updateShopAdmin: (shopId: string, patch: Partial<Shop>) => Promise<{ok: boolean; error?: string}>;
+  toggleShopStatusAdmin: (shopId: string, status: Shop['status']) => Promise<void>;
+  savePlanAdmin: (planId: string, patch: {priceMonthly: number; productLimit: number}) => Promise<{ok: boolean; error?: string}>;
+  reviewPlatformPayment: (paymentId: string, decision: 'Paid' | 'Rejected', note?: string) => Promise<void>;
+  resolveTicketAdmin: (ticketId: string, reply: string) => Promise<void>;
+  saveSystemSettingsAdmin: (patch: Partial<SystemSettings>) => Promise<{ok: boolean; error?: string}>;
   recordAdminAudit: (entry: {
     action: string;
     targetType: string;
@@ -248,7 +255,7 @@ interface AppContextValue {
 const AppContext = createContext<AppContextValue | null>(null);
 
 export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) => {
-  const {isOnline, simulatedOffline, setSimulatedOffline} = useOnlineStatus();
+  const {isOnline} = useOnlineStatus();
 
   const [workspace, setWorkspace] = useState<WorkspaceView>('hub');
   const [ownerInitialTab, setOwnerInitialTab] = useState<string | null>(null);
@@ -259,27 +266,31 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     token?: string;
     pay?: boolean;
   } | null>(null);
+  const [sharedOrder, setSharedOrder] = useState<Order | null>(null);
+  const [sharedOrderLoading, setSharedOrderLoading] = useState(false);
 
-  const [shopTypes, setShopTypes] = useState<ShopTypeConfig[]>(DEMO_SHOP_TYPES);
-  const [profiles, setProfiles] = useState<Profile[]>(DEMO_PROFILES);
-  const [currentProfileId, setCurrentProfileId] = useState<string>('prof-owner-1');
-  const [shops, setShops] = useState<Shop[]>(DEMO_SHOPS);
-  const [categories, setCategories] = useState<Category[]>(DEMO_CATEGORIES);
-  const [products, setProducts] = useState<Product[]>(DEMO_PRODUCTS);
+  const [bootstrapLoading, setBootstrapLoading] = useState(true);
+  const [systemSettings, setSystemSettings] = useState<SystemSettings>(DEFAULT_SYSTEM_SETTINGS);
+
+  const [shopTypes, setShopTypes] = useState<ShopTypeConfig[]>([]);
+  const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [shops, setShops] = useState<Shop[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
   const [offlineDrafts, setOfflineDrafts] = useState<Product[]>([]);
-  const [stockMovements, setStockMovements] = useState<StockMovement[]>(DEMO_STOCK_MOVEMENTS);
-  const [customers, setCustomers] = useState<Customer[]>(DEMO_CUSTOMERS);
-  const [shippingMethods, setShippingMethods] = useState<ShippingMethod[]>(DEMO_SHIPPING_METHODS);
-  const [deliveryZones, setDeliveryZones] = useState<DeliveryZone[]>(DEMO_DELIVERY_ZONES);
-  const [coupons, setCoupons] = useState<Coupon[]>(DEMO_COUPONS);
-  const [banners, setBanners] = useState<Banner[]>(DEMO_BANNERS);
-  const [orders, setOrders] = useState<Order[]>(DEMO_ORDERS);
-  const [plans, setPlans] = useState<SubscriptionPlan[]>(DEMO_PLANS);
-  const [subscriptions, setSubscriptions] = useState<Subscription[]>(DEMO_SUBSCRIPTIONS);
-  const [platformPayments, setPlatformPayments] = useState<PlatformPayment[]>(DEMO_PLATFORM_PAYMENTS);
-  const [notifications, setNotifications] = useState<NotificationItem[]>(DEMO_NOTIFICATIONS);
-  const [tickets, setTickets] = useState<SupportTicket[]>(DEMO_TICKETS);
-  const [adminLogs, setAdminLogs] = useState<AdminLog[]>(DEMO_ADMIN_LOGS);
+  const [stockMovements, setStockMovements] = useState<StockMovement[]>([]);
+  const [customers, setCustomers] = useState<Customer[]>([]);
+  const [shippingMethods, setShippingMethods] = useState<ShippingMethod[]>([]);
+  const [deliveryZones, setDeliveryZones] = useState<DeliveryZone[]>([]);
+  const [coupons, setCoupons] = useState<Coupon[]>([]);
+  const [banners, setBanners] = useState<Banner[]>([]);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [plans, setPlans] = useState<SubscriptionPlan[]>([]);
+  const [subscriptions, setSubscriptions] = useState<Subscription[]>([]);
+  const [platformPayments, setPlatformPayments] = useState<PlatformPayment[]>([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [tickets, setTickets] = useState<SupportTicket[]>([]);
+  const [adminLogs, setAdminLogs] = useState<AdminLog[]>([]);
 
   const [cart, setCart] = useState<CartItem[]>([]);
   const [pendingCartAddition, setPendingCartAddition] = useState<CartItem | null>(null);
@@ -289,27 +300,42 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   const [isSyncing, setIsSyncing] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  // In-memory only Super Admin Bearer token (never persisted to localStorage/sessionStorage)
+  // Strict in-memory auth state (NEVER localStorage/sessionStorage)
+  const [ownerBearerToken, setOwnerBearerToken] = useState<string | null>(null);
+  const ownerBearerTokenRef = useRef<string | null>(null);
+  const [ownerProfile, setOwnerProfile] = useState<Profile | null>(null);
+  const [ownerShopId, setOwnerShopId] = useState<string | null>(null);
+  const [ownerDirectory, setOwnerDirectory] = useState<OwnerDirectoryEntry[]>([]);
+  const [ownerRecoveryCode, setOwnerRecoveryCode] = useState<string | null>(null);
+
   const [adminBearerToken, setAdminBearerToken] = useState<string | null>(null);
+  const adminBearerTokenRef = useRef<string | null>(null);
   const [adminSessionExpiresAt, setAdminSessionExpiresAt] = useState<string | null>(null);
   const [adminBootstrapStatus, setAdminBootstrapStatus] = useState<AdminBootstrapStatus | null>(null);
-  const adminBearerTokenRef = useRef<string | null>(null);
+  const [adminActorName, setAdminActorName] = useState<string>('Super Admin');
 
   const processedIdempotencyKeysRef = useRef<Set<string>>(new Set());
-  const orderIdempotencyRef = useRef<Map<string, Order>>(new Map());
-  const trackingHitsRef = useRef<{timestamps: number[]}>({timestamps: []});
 
-  const currentProfile = useMemo(
-    () => profiles.find((p) => p.id === currentProfileId) || profiles[0],
-    [profiles, currentProfileId],
-  );
+  const currentProfile = useMemo<Profile>(() => {
+    if (adminBearerToken && workspace === 'admin') {
+      return {
+        id: 'prof-admin-1',
+        telegramUserId: 'admin',
+        username: 'super_admin',
+        firstName: adminActorName,
+        role: 'super_admin',
+        createdAt: '',
+      };
+    }
+    return ownerProfile || GUEST_PROFILE;
+  }, [adminBearerToken, adminActorName, workspace, ownerProfile]);
 
   const currentOwnerShop = useMemo(
-    () => shops.find((s) => s.ownerId === currentProfile.id),
-    [shops, currentProfile.id],
+    () => (ownerShopId ? shops.find((s) => s.id === ownerShopId) : undefined),
+    [shops, ownerShopId],
   );
 
-  const scopeKey = `${currentProfile.id}:${currentOwnerShop?.id || 'no-shop'}`;
+  const scopeKey = `${ownerProfile?.id || 'guest'}:${currentOwnerShop?.id || 'no-shop'}`;
 
   const pushToast = useCallback((type: ToastMessage['type'], message: string) => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -323,12 +349,72 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  // Hydrate IndexedDB on mount & scope change
+  const refreshOwnerDirectory = useCallback(async () => {
+    try {
+      const res = await fetch('/api/owner/auth/directory');
+      if (!res.ok) return;
+      const data = (await res.json()) as {accounts?: OwnerDirectoryEntry[]};
+      if (Array.isArray(data.accounts)) {
+        setOwnerDirectory(data.accounts);
+      }
+    } catch {
+      // Ignore offline fetch failure
+    }
+  }, []);
+
+  const refreshPublicBootstrap = useCallback(async () => {
+    try {
+      const res = await fetch('/api/public/bootstrap');
+      if (!res.ok) throw new Error('Bootstrap failed');
+      const data = (await res.json()) as {
+        shopTypes: ShopTypeConfig[];
+        plans: SubscriptionPlan[];
+        shops: Shop[];
+        categories: Category[];
+        products: Product[];
+        shippingMethods: ShippingMethod[];
+        deliveryZones: DeliveryZone[];
+        banners: Banner[];
+        systemSettings?: SystemSettings;
+      };
+      setShopTypes(data.shopTypes || []);
+      setPlans(data.plans || []);
+      setShops(data.shops || []);
+      setCategories(data.categories || []);
+      setProducts(data.products || []);
+      setShippingMethods(data.shippingMethods || []);
+      setDeliveryZones(data.deliveryZones || []);
+      setBanners(data.banners || []);
+      if (data.systemSettings) setSystemSettings(data.systemSettings);
+
+      if (data.shops?.length) {
+        setActiveStoreSlug((prev) =>
+          data.shops.some((s) => s.slug === prev) ? prev : data.shops[0].slug,
+        );
+      }
+      await cachePublicCatalog(data.shops || [], data.products || [], data.categories || []).catch(() => {});
+    } catch {
+      const cached = await loadCachedCatalog().catch(() => null);
+      if (cached && cached.shops.length > 0) {
+        setShops(cached.shops);
+        setProducts(cached.products);
+        setCategories(cached.categories);
+      }
+    } finally {
+      setBootstrapLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshPublicBootstrap();
+    void refreshOwnerDirectory();
+  }, [refreshPublicBootstrap, refreshOwnerDirectory]);
+
+  // Hydrate IndexedDB drafts/cart/outbox when scopeKey changes
   useEffect(() => {
     let active = true;
     (async () => {
       try {
-        await cachePublicCatalog(shops, products, categories);
         const [savedCart, drafts, outbox, lastSync] = await Promise.all([
           loadCartItems(),
           loadProductDrafts(scopeKey),
@@ -345,17 +431,118 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         setSyncOutbox(outbox);
         setLastSyncedAt(lastSync);
       } catch {
-        // Fallback gracefully if IndexedDB is restricted
+        // Ignore IndexedDB unavailability
       }
     })();
     return () => {
       active = false;
     };
-  }, [scopeKey]);
+  }, [scopeKey, currentOwnerShop, orders]);
 
-  // Sync Engine Runner
+  const hydrateOwnerWorkspace = useCallback(async (token: string): Promise<boolean> => {
+    try {
+      const res = await fetch('/api/owner/workspace', {
+        headers: {Authorization: `Bearer ${token}`},
+      });
+      if (!res.ok) return false;
+      const data = (await res.json()) as {
+        profile: Profile;
+        shop: Shop;
+        categories: Category[];
+        products: Product[];
+        stockMovements: StockMovement[];
+        customers: Customer[];
+        shippingMethods: ShippingMethod[];
+        deliveryZones: DeliveryZone[];
+        coupons: Coupon[];
+        banners: Banner[];
+        orders: Order[];
+        notifications: NotificationItem[];
+        subscription: Subscription | null;
+        platformPayments: PlatformPayment[];
+        tickets: SupportTicket[];
+      };
+
+      setOwnerProfile(data.profile);
+      setOwnerShopId(data.shop.id);
+      setShops((prev) =>
+        prev.some((s) => s.id === data.shop.id)
+          ? prev.map((s) => (s.id === data.shop.id ? data.shop : s))
+          : [data.shop, ...prev],
+      );
+      setCategories((prev) => [
+        ...prev.filter((c) => c.shopId !== data.shop.id),
+        ...(data.categories || []),
+      ]);
+      setProducts((prev) => [
+        ...prev.filter((p) => p.shopId !== data.shop.id),
+        ...(data.products || []),
+      ]);
+      setShippingMethods((prev) => [
+        ...prev.filter((m) => m.shopId !== data.shop.id),
+        ...(data.shippingMethods || []),
+      ]);
+      setDeliveryZones((prev) => [
+        ...prev.filter((z) => z.shopId !== data.shop.id),
+        ...(data.deliveryZones || []),
+      ]);
+      setBanners((prev) => [
+        ...prev.filter((b) => b.shopId !== data.shop.id),
+        ...(data.banners || []),
+      ]);
+      setStockMovements(data.stockMovements || []);
+      setCustomers(data.customers || []);
+      setCoupons(data.coupons || []);
+      setOrders(data.orders || []);
+      setNotifications(data.notifications || []);
+      setPlatformPayments(data.platformPayments || []);
+      setTickets(data.tickets || []);
+      if (data.subscription) {
+        setSubscriptions([data.subscription]);
+      }
+      setActiveStoreSlug(data.shop.slug);
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const hydrateAdminConsole = useCallback(async (token: string): Promise<boolean> => {
+    try {
+      const res = await fetch('/api/admin/console-data', {
+        headers: {Authorization: `Bearer ${token}`},
+      });
+      if (!res.ok) return false;
+      const data = (await res.json()) as {
+        profiles: Profile[];
+        shops: Shop[];
+        shopTypes: ShopTypeConfig[];
+        plans: SubscriptionPlan[];
+        subscriptions: Subscription[];
+        platformPayments: PlatformPayment[];
+        tickets: SupportTicket[];
+        adminLogs: AdminLog[];
+        systemSettings: SystemSettings;
+      };
+      setProfiles(data.profiles || []);
+      setShops(data.shops || []);
+      setShopTypes(data.shopTypes || []);
+      setPlans(data.plans || []);
+      setSubscriptions(data.subscriptions || []);
+      setPlatformPayments(data.platformPayments || []);
+      setTickets(data.tickets || []);
+      setAdminLogs(data.adminLogs || []);
+      if (data.systemSettings) setSystemSettings(data.systemSettings);
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  // Real Server-Backed Sync Engine Runner
   const triggerSyncNow = useCallback(async () => {
-    if (!isOnline || isSyncing) return;
+    const token = ownerBearerTokenRef.current;
+    if (!isOnline || isSyncing || !token) return;
     const ops = await loadSyncOperations(scopeKey);
     const pendingCount = ops.filter((o) => o.status === 'pending' || o.status === 'failed').length;
     if (pendingCount === 0) return;
@@ -367,44 +554,60 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         scopeKey,
         {
           isOnline,
-          getServerEntityVersion: (entityType, entityId) => {
-            if (entityType === 'product') {
-              return products.find((p) => p.id === entityId)?.version ?? null;
-            }
-            return null;
-          },
-          getServerEntitySnapshot: (entityType, entityId) => {
-            if (entityType === 'product') {
-              const p = products.find((item) => item.id === entityId);
-              return p ? (p as unknown as Record<string, unknown>) : undefined;
-            }
-            return undefined;
-          },
-          commitOperationToAuthoritativeState: (op) => {
+          commitOperationToServer: async (op) => {
             if (op.entityType === 'product' && op.operation === 'upsert') {
               const incoming = op.payload as unknown as Product;
-              setProducts((prev) => {
-                const exists = prev.some((p) => p.id === incoming.id);
-                const nextProd: Product = {
-                  ...incoming,
-                  isOfflineDraft: false,
-                  version: incoming.version + 1,
-                  updatedAt: new Date().toISOString(),
-                };
-                return exists
-                  ? prev.map((p) => (p.id === incoming.id ? nextProd : p))
-                  : [nextProd, ...prev];
+              const res = await fetch('/api/owner/products', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({product: incoming, baseVersion: op.baseVersion}),
               });
-              removeProductDraft(incoming.id).catch(() => {});
-              setOfflineDrafts((prev) => prev.filter((d) => d.id !== incoming.id));
-            }
-            if (op.entityType === 'product' && op.operation === 'archive') {
+              const data = (await res.json().catch(() => ({}))) as {
+                ok?: boolean;
+                product?: Product;
+                error?: string;
+                serverSnapshot?: Record<string, unknown>;
+              };
+              if (res.status === 409) {
+                return {
+                  ok: false,
+                  conflict: true,
+                  serverSnapshot: data.serverSnapshot,
+                  errorMessage: data.error || 'Version conflict detected on server.',
+                };
+              }
+              if (!res.ok || !data.product) {
+                return {ok: false, errorMessage: data.error || 'Failed to sync product.'};
+              }
               setProducts((prev) =>
-                prev.map((p) =>
-                  p.id === op.entityId ? {...p, status: 'archived', version: p.version + 1} : p,
-                ),
+                prev.some((p) => p.id === data.product!.id)
+                  ? prev.map((p) => (p.id === data.product!.id ? data.product! : p))
+                  : [data.product!, ...prev],
               );
+              await removeProductDraft(incoming.id).catch(() => {});
+              setOfflineDrafts((prev) => prev.filter((d) => d.id !== incoming.id));
+              return {ok: true};
             }
+
+            if (op.entityType === 'product' && op.operation === 'archive') {
+              const res = await fetch(`/api/owner/products/${encodeURIComponent(op.entityId)}/archive`, {
+                method: 'POST',
+                headers: {Authorization: `Bearer ${token}`},
+              });
+              const data = (await res.json().catch(() => ({}))) as {product?: Product; error?: string};
+              if (!res.ok) {
+                return {ok: false, errorMessage: data.error || 'Archive sync failed.'};
+              }
+              if (data.product) {
+                setProducts((prev) => prev.map((p) => (p.id === data.product!.id ? data.product! : p)));
+              }
+              return {ok: true};
+            }
+
+            return {ok: true};
           },
         },
         processedIdempotencyKeysRef.current,
@@ -414,62 +617,71 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         setLastSyncedAt(syncedAt);
         pushToast('success', 'Offline changes synchronized with server.');
       }
-      const hasConflict = updated.some((o) => o.status === 'conflict');
-      if (hasConflict) {
+      if (updated.some((o) => o.status === 'conflict')) {
         pushToast('error', 'Sync conflict detected. Please review pending conflicts.');
       }
     } finally {
       setIsSyncing(false);
     }
-  }, [isOnline, isSyncing, scopeKey, products, pushToast]);
+  }, [isOnline, isSyncing, scopeKey, pushToast]);
 
-  // Auto-sync triggers: online return, visibility resume, periodic retry check
   useEffect(() => {
-    if (isOnline) {
-      triggerSyncNow();
+    if (isOnline && ownerBearerToken) {
+      void triggerSyncNow();
     }
     const onVisibility = () => {
-      if (document.visibilityState === 'visible' && isOnline) {
-        triggerSyncNow();
+      if (document.visibilityState === 'visible' && isOnline && ownerBearerToken) {
+        void triggerSyncNow();
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
     const interval = setInterval(() => {
-      if (isOnline) triggerSyncNow();
+      if (isOnline && ownerBearerToken) {
+        void triggerSyncNow();
+      }
     }, 10000);
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
       clearInterval(interval);
     };
-  }, [isOnline, triggerSyncNow]);
+  }, [isOnline, ownerBearerToken, triggerSyncNow]);
 
   const resolveSyncConflict = async (opId: string, resolution: 'keep_local' | 'accept_server') => {
     const op = syncOutbox.find((o) => o.id === opId);
+    const token = ownerBearerTokenRef.current;
     if (!op) return;
 
-    if (resolution === 'keep_local' && op.entityType === 'product') {
+    if (resolution === 'keep_local' && op.entityType === 'product' && token) {
       const incoming = op.payload as unknown as Product;
-      const serverProd = products.find((p) => p.id === incoming.id);
-      const nextVersion = (serverProd?.version || incoming.version) + 1;
-      setProducts((prev) =>
-        prev.map((p) =>
-          p.id === incoming.id
-            ? {
-                ...incoming,
-                stock: serverProd ? serverProd.stock : incoming.stock, // Stock remains server-authoritative!
-                version: nextVersion,
-                isOfflineDraft: false,
-                updatedAt: new Date().toISOString(),
-              }
-            : p,
-        ),
-      );
-      await removeProductDraft(incoming.id);
+      const serverSnap = op.conflictServerSnapshot as Partial<Product> | undefined;
+      const nextBaseVersion = typeof serverSnap?.version === 'number' ? serverSnap.version : incoming.version;
+      const res = await fetch('/api/owner/products', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          product: {...incoming, version: nextBaseVersion},
+          baseVersion: nextBaseVersion,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {product?: Product; error?: string};
+      if (!res.ok || !data.product) {
+        pushToast('error', data.error || 'Could not resolve conflict on server.');
+        return;
+      }
+      setProducts((prev) => prev.map((p) => (p.id === data.product!.id ? data.product! : p)));
+      await removeProductDraft(incoming.id).catch(() => {});
       setOfflineDrafts((prev) => prev.filter((d) => d.id !== incoming.id));
       pushToast('success', 'Local edits confirmed; server stock preserved.');
     } else {
-      await removeProductDraft(op.entityId);
+      await removeProductDraft(op.entityId).catch(() => {});
       setOfflineDrafts((prev) => prev.filter((d) => d.id !== op.entityId));
+      if (op.conflictServerSnapshot) {
+        const snap = op.conflictServerSnapshot as unknown as Product;
+        setProducts((prev) => prev.map((p) => (p.id === snap.id ? snap : p)));
+      }
       pushToast('info', 'Accepted server version and discarded conflicting draft.');
     }
 
@@ -477,52 +689,106 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     setSyncOutbox((prev) => prev.filter((o) => o.id !== opId));
   };
 
-  const switchProfile = async (profileId: string) => {
-    const target = profiles.find((p) => p.id === profileId);
-    if (target?.role === 'super_admin' && !adminBearerTokenRef.current) {
-      pushToast('error', 'Super Admin credentials verification required.');
-      return;
+  // Owner Authentication Actions
+  const loginShopOwner: AppContextValue['loginShopOwner'] = async (username, passcode) => {
+    try {
+      const res = await fetch('/api/owner/auth/login', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({username, passcode}),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        token?: string;
+        profile?: Profile;
+        shop?: Shop;
+        error?: string;
+      };
+      if (!res.ok || !data.token) {
+        return {ok: false, error: data.error || 'Invalid credentials.'};
+      }
+      ownerBearerTokenRef.current = data.token;
+      setOwnerBearerToken(data.token);
+      setOwnerRecoveryCode(null);
+      await hydrateOwnerWorkspace(data.token);
+      pushToast('success', `Signed in as @${data.profile?.username || username}.`);
+      return {ok: true};
+    } catch {
+      return {ok: false, error: 'Unable to reach authentication server.'};
     }
-    await clearPrivateScopedData(scopeKey).catch(() => {});
-    setCurrentProfileId(profileId);
-    pushToast('info', 'Switched account and isolated cached owner workspace.');
   };
 
-  const registerTelegramUser = (payload: {
-    telegramUserId: string;
-    username: string;
-    firstName: string;
-    lastName?: string;
-    phone?: string;
-  }) => {
-    const existing = profiles.find((p) => p.telegramUserId === payload.telegramUserId);
-    if (existing) {
-      setCurrentProfileId(existing.id);
-      const existingShop = shops.find((s) => s.ownerId === existing.id);
-      return {profile: existing, existingShop};
+  const claimStarterShopOwner: AppContextValue['claimStarterShopOwner'] = async (shopId, passcode) => {
+    try {
+      const res = await fetch('/api/owner/auth/claim', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({shopId, passcode}),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        token?: string;
+        profile?: Profile;
+        error?: string;
+      };
+      if (!res.ok || !data.token) {
+        return {ok: false, error: data.error || 'Could not claim starter shop.'};
+      }
+      ownerBearerTokenRef.current = data.token;
+      setOwnerBearerToken(data.token);
+      setOwnerRecoveryCode(null);
+      await Promise.all([hydrateOwnerWorkspace(data.token), refreshOwnerDirectory()]);
+      pushToast('success', `Passcode claimed! Welcome @${data.profile?.username || 'owner'}.`);
+      return {ok: true};
+    } catch {
+      return {ok: false, error: 'Unable to reach server.'};
     }
-    const created: Profile = {
-      id: `prof-${Date.now()}`,
-      telegramUserId: payload.telegramUserId,
-      username: payload.username,
-      firstName: payload.firstName,
-      lastName: payload.lastName,
-      phone: payload.phone,
-      role: 'shop_owner',
-      createdAt: new Date().toISOString(),
-    };
-    setProfiles((prev) => [...prev, created]);
-    setCurrentProfileId(created.id);
-    return {profile: created, existingShop: undefined};
   };
 
-  const autoContinueWithTelegram: AppContextValue['autoContinueWithTelegram'] = (override) => {
+  const authenticateTelegramWebApp: AppContextValue['authenticateTelegramWebApp'] = async (initData) => {
+    try {
+      const res = await fetch('/api/owner/auth/telegram-webapp', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({initData}),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        token?: string;
+        shop?: Shop;
+        isNewShop?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.token) {
+        return {ok: false, error: data.error || 'Telegram WebApp verification failed.'};
+      }
+      ownerBearerTokenRef.current = data.token;
+      setOwnerBearerToken(data.token);
+      await Promise.all([
+        hydrateOwnerWorkspace(data.token),
+        refreshPublicBootstrap(),
+        refreshOwnerDirectory(),
+      ]);
+      pushToast(
+        'success',
+        data.isNewShop
+          ? `Telegram verified & "${data.shop?.name.en}" auto-created!`
+          : `Welcome back to ${data.shop?.name.en}!`,
+      );
+      return {ok: true, shop: data.shop};
+    } catch {
+      return {ok: false, error: 'Unable to verify Telegram WebApp session.'};
+    }
+  };
+
+  const autoContinueWithTelegram: AppContextValue['autoContinueWithTelegram'] = async (override) => {
     const tgWebApp = (
       window as Window & {
         Telegram?: {
           WebApp?: {
             ready?: () => void;
             expand?: () => void;
+            initData?: string;
             initDataUnsafe?: {
               user?: {
                 id?: number | string;
@@ -538,145 +804,153 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     tgWebApp?.ready?.();
     tgWebApp?.expand?.();
 
+    // If genuine Telegram Mini App signed initData is present and no custom form override was passed,
+    // verify cryptographically via /api/owner/auth/telegram-webapp first.
+    if (tgWebApp?.initData && !override) {
+      const tgRes = await authenticateTelegramWebApp(tgWebApp.initData);
+      if (tgRes.ok && tgRes.shop) {
+        return {ok: true, shop: tgRes.shop, isNewShop: true};
+      }
+    }
+
     const tgUser = tgWebApp?.initDataUnsafe?.user;
-    const rawId =
-      override?.telegramUserId?.trim() ||
-      (tgUser?.id ? String(tgUser.id) : '') ||
-      String(Math.floor(500000000 + Math.random() * 499999999));
-    const rawFirst =
-      override?.firstName?.trim() ||
-      tgUser?.first_name?.trim() ||
-      'Merchant';
-    const rawLast = override?.lastName?.trim() || tgUser?.last_name?.trim() || '';
-    const cleanUserBase = (
-      override?.username?.trim() ||
-      tgUser?.username?.trim() ||
-      `${rawFirst}_${rawId.slice(-4)}`
-    )
-      .replace(/^@/, '')
-      .replace(/[^a-zA-Z0-9_]/g, '_')
-      .toLowerCase();
-
-    const existingProfile = profiles.find((p) => p.telegramUserId === rawId);
-    let activeProf: Profile;
-    if (existingProfile) {
-      activeProf = existingProfile;
-      setCurrentProfileId(existingProfile.id);
-    } else {
-      activeProf = {
-        id: `prof-${Date.now()}`,
-        telegramUserId: rawId,
-        username: cleanUserBase,
-        firstName: rawFirst,
-        lastName: rawLast || undefined,
-        phone: override?.phone?.trim() || '012 000 000',
-        role: 'shop_owner',
-        createdAt: new Date().toISOString(),
+    try {
+      const res = await fetch('/api/owner/auth/auto-create-shop', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          telegramUserId: override?.telegramUserId || (tgUser?.id ? String(tgUser.id) : undefined),
+          username: override?.username || tgUser?.username,
+          firstName: override?.firstName || tgUser?.first_name,
+          lastName: override?.lastName || tgUser?.last_name,
+          phone: override?.phone,
+          passcode: override?.passcode,
+          shopTypeSlug: override?.shopTypeSlug,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        token?: string;
+        profile?: Profile;
+        shop?: Shop;
+        recoveryCode?: string;
+        isNewShop?: boolean;
+        error?: string;
       };
-      setProfiles((prev) => [...prev, activeProf]);
-      setCurrentProfileId(activeProf.id);
+      if (!res.ok || !data.token || !data.shop || !data.profile) {
+        pushToast('error', data.error || 'Could not auto-create shop.');
+        return {ok: false, error: data.error || 'Could not auto-create shop.'};
+      }
+      ownerBearerTokenRef.current = data.token;
+      setOwnerBearerToken(data.token);
+      setOwnerRecoveryCode(data.recoveryCode || null);
+      await Promise.all([
+        hydrateOwnerWorkspace(data.token),
+        refreshPublicBootstrap(),
+        refreshOwnerDirectory(),
+      ]);
+      pushToast('success', `Telegram connected & "${data.shop.name.en}" auto-created!`);
+      return {
+        ok: true,
+        profile: data.profile,
+        shop: data.shop,
+        recoveryCode: data.recoveryCode,
+        isNewShop: true,
+      };
+    } catch {
+      return {ok: false, error: 'Unable to reach server to create shop.'};
     }
+  };
 
-    const existingShop = shops.find((s) => s.ownerId === activeProf.id);
-    if (existingShop) {
-      setActiveStoreSlug(existingShop.slug);
-      pushToast('info', `Welcome back @${activeProf.username}! Loaded ${existingShop.name.en}.`);
-      return {profile: activeProf, shop: existingShop, isNewShop: false};
+  const createShopFromWizard: AppContextValue['createShopFromWizard'] = async (shopInput, ownerMeta) => {
+    if (!isOnline) {
+      return {ok: false, error: 'Creating a shop requires an online connection for slug verification.'};
     }
-
-    const baseSlug =
-      cleanUserBase.replace(/_/g, '-').replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '') ||
-      `shop-${rawId.slice(-4)}`;
-    let uniqueSlug = baseSlug;
-    let suffix = 2;
-    while (shops.some((s) => s.slug === uniqueSlug)) {
-      uniqueSlug = `${baseSlug}-${suffix++}`;
+    try {
+      const res = await fetch('/api/owner/auth/create-shop-wizard', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          ...ownerMeta,
+          shop: shopInput,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        token?: string;
+        shop?: Shop;
+        error?: string;
+      };
+      if (!res.ok || !data.token || !data.shop) {
+        return {ok: false, error: data.error || 'Could not publish shop.'};
+      }
+      ownerBearerTokenRef.current = data.token;
+      setOwnerBearerToken(data.token);
+      setOwnerRecoveryCode(null);
+      await Promise.all([
+        hydrateOwnerWorkspace(data.token),
+        refreshPublicBootstrap(),
+        refreshOwnerDirectory(),
+      ]);
+      pushToast('success', 'Shop published successfully!');
+      return {ok: true, shop: data.shop};
+    } catch {
+      return {ok: false, error: 'Unable to reach server.'};
     }
+  };
 
-    const shopId = `shop-${Date.now()}`;
-    const subId = `sub-${Date.now()}`;
-    const now = new Date().toISOString();
-    const displayNameEn = `${rawFirst}'s Shop`;
-    const displayNameKm = `ហាង ${rawFirst}`;
-    const logoLetters =
-      `${rawFirst.slice(0, 1)}${(rawLast || rawFirst.slice(1)).slice(0, 1)}`.toUpperCase() || 'SM';
+  const changeOwnerPassword: AppContextValue['changeOwnerPassword'] = async (
+    currentPasscode,
+    newPasscode,
+  ) => {
+    const token = ownerBearerTokenRef.current;
+    if (!token) return {ok: false, error: 'Owner authentication required.'};
+    try {
+      const res = await fetch('/api/owner/auth/change-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({currentPasscode, newPasscode}),
+      });
+      const data = (await res.json()) as {ok?: boolean; error?: string};
+      if (!res.ok) return {ok: false, error: data.error || 'Could not update passcode.'};
+      setOwnerRecoveryCode(null);
+      pushToast('success', 'Owner access passcode updated.');
+      return {ok: true};
+    } catch {
+      return {ok: false, error: 'Unable to reach server.'};
+    }
+  };
 
-    const newShop: Shop = {
-      id: shopId,
-      ownerId: activeProf.id,
-      shopTypeSlug: override?.shopTypeSlug || 'coffee',
-      slug: uniqueSlug,
-      name: {km: displayNameKm, en: displayNameEn},
-      description: {
-        km: 'ហាងអនឡាញបង្កើតដោយស្វ័យប្រវត្តិ — អ្នកអាចកែប្រែព័ត៌មាននៅផ្ទាំង Admin គ្រប់ពេល',
-        en: 'Auto-created Telegram shop — customize your branding, products, and QR anytime in Admin.',
-      },
-      logoText: logoLetters,
-      bannerUrl: '/src/assets/images/shop_banner_coffee_1796879853773.jpg',
-      defaultLanguage: 'km',
-      currency: 'USD',
-      exchangeRate: 4100,
-      status: 'active',
-      phone: activeProf.phone || '012 000 000',
-      telegramHandle: `@${activeProf.username}`,
-      adminOrderLink: `https://t.me/${activeProf.username}`,
-      address: 'Phnom Penh, Cambodia',
-      paymentQrAccountName: `${rawFirst} ${rawLast}`.trim().toUpperCase(),
-      paymentQrBankName: 'ABA / Bakong KHQR',
-      paymentQrPayload: `KHQR:${uniqueSlug}:${activeProf.telegramUserId}`,
-      codEnabled: true,
-      adminLinkEnabled: true,
-      qrEnabled: true,
-      autoSendTelegramOrderSummary: true,
-      subscriptionId: subId,
-      createdAt: now,
-    };
-
-    const newSub: Subscription = {
-      id: subId,
-      shopId,
-      planId: 'plan-free',
-      status: 'active',
-      startsAt: now,
-      endsAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
-    };
-
-    setShops((prev) => [...prev, newShop]);
-    setSubscriptions((prev) => [...prev, newSub]);
-    setShippingMethods((prev) => [
-      ...prev,
-      {
-        id: `ship-pickup-${shopId}`,
-        shopId,
-        type: 'pickup',
-        name: {km: 'មកទទួលនៅហាងផ្ទាល់', en: 'In-Store Pickup'},
-        baseFee: 0,
-        notes: 'Pickup at shop counter',
-        active: true,
-      },
-      {
-        id: `ship-local-${shopId}`,
-        shopId,
-        type: 'local_delivery',
-        name: {km: 'ដឹកជញ្ជូនក្នុងក្រុង', en: 'Local Delivery'},
-        baseFee: 1.5,
-        notes: 'Same-day local rider',
-        active: true,
-      },
-    ]);
-    setCategories((prev) => [
-      ...prev,
-      {
-        id: `cat-auto-${shopId}`,
-        shopId,
-        name: {km: 'ទំនិញទូទៅ', en: 'General Items'},
-        sortOrder: 1,
-        active: true,
-      },
-    ]);
-    setActiveStoreSlug(newShop.slug);
-    pushToast('success', `Telegram connected & "${newShop.name.en}" auto-created!`);
-    return {profile: activeProf, shop: newShop, isNewShop: true};
+  const logoutShopOwner = async (returnToHub = true) => {
+    const token = ownerBearerTokenRef.current;
+    if (token) {
+      await fetch('/api/owner/auth/logout', {
+        method: 'POST',
+        headers: {Authorization: `Bearer ${token}`},
+      }).catch(() => {});
+    }
+    await clearPrivateScopedData(scopeKey).catch(() => {});
+    ownerBearerTokenRef.current = null;
+    setOwnerBearerToken(null);
+    setOwnerProfile(null);
+    setOwnerShopId(null);
+    setOwnerRecoveryCode(null);
+    setOrders([]);
+    setCustomers([]);
+    setNotifications([]);
+    setTickets([]);
+    setStockMovements([]);
+    setCoupons([]);
+    setPlatformPayments([]);
+    setSubscriptions([]);
+    await refreshPublicBootstrap();
+    if (returnToHub) {
+      setWorkspace('hub');
+    }
+    pushToast('info', 'Signed out and cleared local private owner cache.');
   };
 
   // Cart Operations (Single-shop enforcement)
@@ -735,89 +1009,40 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     return oldShop ? oldShop.name.en : 'another shop';
   }, [pendingCartAddition, cart, shops]);
 
-  // Shop CRUD
-  const createShopFromWizard = (
-    shopInput: Omit<Shop, 'id' | 'ownerId' | 'subscriptionId' | 'createdAt'>,
-  ) => {
-    if (!isOnline) {
-      return {ok: false, error: 'Creating a shop requires an online connection for slug verification.'};
-    }
-    if (currentOwnerShop) {
-      return {ok: false, error: '1 Telegram User = 1 Shop rule: You already own a shop.'};
-    }
-    const cleanSlug = shopInput.slug.toLowerCase().trim().replace(/[^a-z0-9-]+/g, '-');
-    if (shops.some((s) => s.slug === cleanSlug)) {
-      return {ok: false, error: `Slug "${cleanSlug}" is already taken.`};
-    }
-    const shopId = `shop-${Date.now()}`;
-    const subId = `sub-${Date.now()}`;
-    const newShop: Shop = {
-      ...shopInput,
-      id: shopId,
-      slug: cleanSlug,
-      ownerId: currentProfile.id,
-      subscriptionId: subId,
-      createdAt: new Date().toISOString(),
-    };
-    const newSub: Subscription = {
-      id: subId,
-      shopId,
-      planId: 'plan-free',
-      status: 'active',
-      startsAt: new Date().toISOString(),
-      endsAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
-    };
-    setShops((prev) => [...prev, newShop]);
-    setSubscriptions((prev) => [...prev, newSub]);
-    setShippingMethods((prev) => [
-      ...prev,
-      {
-        id: `ship-pickup-${shopId}`,
-        shopId,
-        type: 'pickup',
-        name: {km: 'មកទទួលនៅហាងផ្ទាល់', en: 'In-Store Pickup'},
-        baseFee: 0,
-        notes: 'Pickup at shop counter',
-        active: true,
-      },
-      {
-        id: `ship-local-${shopId}`,
-        shopId,
-        type: 'local_delivery',
-        name: {km: 'ដឹកជញ្ជូនក្នុងក្រុង', en: 'Local Delivery'},
-        baseFee: 1.5,
-        notes: 'Same-day local rider',
-        active: true,
-      },
-    ]);
-    setActiveStoreSlug(newShop.slug);
-    pushToast('success', 'Shop published successfully!');
-    return {ok: true, shop: newShop};
-  };
-
-  const updateShop = (shopId: string, patch: Partial<Shop>) => {
-    if (patch.slug) {
-      const normalized = patch.slug.toLowerCase().trim().replace(/[^a-z0-9-]+/g, '-');
-      if (shops.some((s) => s.id !== shopId && s.slug === normalized)) {
-        return {ok: false, error: 'That shop slug is already in use.'};
+  // Owner Shop & Catalog Operations
+  const updateShop: AppContextValue['updateShop'] = async (_shopId, patch) => {
+    const token = ownerBearerTokenRef.current;
+    if (!token) return {ok: false, error: 'Owner authentication required.'};
+    try {
+      const res = await fetch('/api/owner/shop', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(patch),
+      });
+      const data = (await res.json()) as {ok?: boolean; shop?: Shop; error?: string};
+      if (!res.ok || !data.shop) {
+        return {ok: false, error: data.error || 'Could not update shop.'};
       }
-      patch.slug = normalized;
+      setShops((prev) => prev.map((s) => (s.id === data.shop!.id ? data.shop! : s)));
+      setActiveStoreSlug(data.shop.slug);
+      pushToast('success', 'Shop settings saved.');
+      return {ok: true};
+    } catch {
+      return {ok: false, error: 'Unable to reach server.'};
     }
-    setShops((prev) => prev.map((s) => (s.id === shopId ? {...s, ...patch} : s)));
-    pushToast('success', 'Shop settings saved.');
-    return {ok: true};
   };
 
-  const saveProduct = async (product: Product, forceOfflineDraft = false) => {
+  const saveProduct: AppContextValue['saveProduct'] = async (product, forceOfflineDraft = false) => {
     if (!isOnline || forceOfflineDraft || product.status === 'draft') {
       await saveProductDraft(scopeKey, product);
       setOfflineDrafts((prev) => {
         const exists = prev.some((d) => d.id === product.id);
         return exists ? prev.map((d) => (d.id === product.id ? product : d)) : [product, ...prev];
       });
-      if (isOnline && !forceOfflineDraft && product.status !== 'draft') {
-        // fall through to online save
-      } else if (!isOnline && product.status !== 'draft') {
+      if (!isOnline && product.status !== 'draft') {
         const op: SyncOperation = {
           id: `op-${Date.now()}`,
           idempotencyId: `idem-${crypto.randomUUID()}`,
@@ -835,26 +1060,72 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         await putSyncOperation(op);
         setSyncOutbox((prev) => [...prev, op]);
         pushToast('info', 'Offline: Product change queued in sync outbox.');
-        return;
-      } else {
+        return {ok: true};
+      }
+      if (forceOfflineDraft || !isOnline) {
         pushToast('info', 'Product draft saved locally in IndexedDB.');
-        return;
+        return {ok: true};
       }
     }
 
-    setProducts((prev) => {
-      const exists = prev.some((p) => p.id === product.id);
-      const nextProd = {
-        ...product,
-        isOfflineDraft: false,
-        version: exists ? product.version + 1 : 1,
-        updatedAt: new Date().toISOString(),
-      };
-      return exists ? prev.map((p) => (p.id === product.id ? nextProd : p)) : [nextProd, ...prev];
+    const token = ownerBearerTokenRef.current;
+    if (!token) {
+      pushToast('error', 'Owner authentication required.');
+      return {ok: false, error: 'Owner authentication required.'};
+    }
+
+    const res = await fetch('/api/owner/products', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({product, baseVersion: product.version}),
     });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      product?: Product;
+      error?: string;
+      serverSnapshot?: Record<string, unknown>;
+    };
+
+    if (res.status === 409) {
+      const op: SyncOperation = {
+        id: `op-${Date.now()}`,
+        idempotencyId: `idem-${crypto.randomUUID()}`,
+        scopeKey,
+        entityType: 'product',
+        entityId: product.id,
+        operation: 'upsert',
+        payload: product as unknown as Record<string, unknown>,
+        baseVersion: product.version,
+        status: 'conflict',
+        retryCount: 0,
+        nextRetryAt: Date.now(),
+        errorMessage: data.error || 'Version conflict detected.',
+        conflictServerSnapshot: data.serverSnapshot,
+        createdAt: new Date().toISOString(),
+      };
+      await putSyncOperation(op);
+      setSyncOutbox((prev) => [...prev, op]);
+      pushToast('error', data.error || 'Version conflict detected.');
+      return {ok: false, error: data.error};
+    }
+
+    if (!res.ok || !data.product) {
+      pushToast('error', data.error || 'Failed to save product.');
+      return {ok: false, error: data.error};
+    }
+
+    setProducts((prev) =>
+      prev.some((p) => p.id === data.product!.id)
+        ? prev.map((p) => (p.id === data.product!.id ? data.product! : p))
+        : [data.product!, ...prev],
+    );
     await removeProductDraft(product.id).catch(() => {});
     setOfflineDrafts((prev) => prev.filter((d) => d.id !== product.id));
     pushToast('success', 'Product saved.');
+    return {ok: true};
   };
 
   const archiveProduct = async (productId: string) => {
@@ -879,928 +1150,751 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       pushToast('info', 'Offline: Archive operation queued for sync.');
       return;
     }
-    setProducts((prev) =>
-      prev.map((p) => (p.id === productId ? {...p, status: 'archived', version: p.version + 1} : p)),
-    );
+
+    const token = ownerBearerTokenRef.current;
+    if (!token) return;
+    const res = await fetch(`/api/owner/products/${encodeURIComponent(productId)}/archive`, {
+      method: 'POST',
+      headers: {Authorization: `Bearer ${token}`},
+    });
+    const data = (await res.json().catch(() => ({}))) as {product?: Product; error?: string};
+    if (!res.ok || !data.product) {
+      pushToast('error', data.error || 'Failed to archive product.');
+      return;
+    }
+    setProducts((prev) => prev.map((p) => (p.id === data.product!.id ? data.product! : p)));
     pushToast('info', 'Product archived (preserved for order history integrity).');
   };
 
   const duplicateProduct = async (productId: string) => {
-    const src = products.find((p) => p.id === productId);
-    if (!src) return;
-    const copy: Product = {
-      ...src,
-      id: `prod-${Date.now()}`,
-      name: {km: `${src.name.km} (ច្បាប់ចម្លង)`, en: `${src.name.en} (Copy)`},
-      sku: `${src.sku}-COPY-${Math.floor(Math.random() * 90 + 10)}`,
-      status: 'draft',
-      version: 1,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    await saveProduct(copy, true);
+    const token = ownerBearerTokenRef.current;
+    if (!token) return;
+    const res = await fetch(`/api/owner/products/${encodeURIComponent(productId)}/duplicate`, {
+      method: 'POST',
+      headers: {Authorization: `Bearer ${token}`},
+    });
+    const data = (await res.json().catch(() => ({}))) as {product?: Product; error?: string};
+    if (!res.ok || !data.product) {
+      pushToast('error', data.error || 'Could not duplicate product.');
+      return;
+    }
+    setProducts((prev) => [data.product!, ...prev]);
+    pushToast('success', 'Product duplicated as draft.');
   };
 
-  const adjustStock = (params: {
-    shopId: string;
-    productId: string;
-    variantId?: string;
-    delta: number;
-    movementType: StockMovement['movementType'];
-    reference: string;
-  }) => {
+  const adjustStock: AppContextValue['adjustStock'] = async (params) => {
     if (!isOnline) {
       return {ok: false, error: 'Official stock adjustments require an online connection.'};
     }
-    const product = products.find((p) => p.id === params.productId && p.shopId === params.shopId);
-    if (!product) return {ok: false, error: 'Product not found in authorized shop.'};
+    const token = ownerBearerTokenRef.current;
+    if (!token) return {ok: false, error: 'Owner authentication required.'};
 
-    if (params.variantId) {
-      const variant = product.variants.find((v) => v.id === params.variantId);
-      if (!variant) return {ok: false, error: 'Variant not found.'};
-      if (variant.stock + params.delta < 0) {
-        return {ok: false, error: 'Negative stock prevented by server validation.'};
+    try {
+      const res = await fetch('/api/owner/inventory/adjust', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          productId: params.productId,
+          variantId: params.variantId,
+          delta: params.delta,
+          movementType: params.movementType,
+          reference: params.reference,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        product?: Product;
+        movement?: StockMovement;
+        error?: string;
+      };
+      if (!res.ok || !data.product) {
+        return {ok: false, error: data.error || 'Stock adjustment failed.'};
       }
-    } else if (product.stock + params.delta < 0) {
-      return {ok: false, error: 'Negative stock prevented by server validation.'};
+      setProducts((prev) => prev.map((p) => (p.id === data.product!.id ? data.product! : p)));
+      if (data.movement) {
+        setStockMovements((prev) => [data.movement!, ...prev]);
+      }
+      pushToast('success', 'Inventory adjusted and logged.');
+      return {ok: true};
+    } catch {
+      return {ok: false, error: 'Unable to reach server.'};
     }
-
-    setProducts((prev) =>
-      prev.map((p) => {
-        if (p.id !== params.productId) return p;
-        const nextVariants = params.variantId
-          ? p.variants.map((v) => (v.id === params.variantId ? {...v, stock: v.stock + params.delta} : v))
-          : p.variants;
-        const nextStock = params.variantId
-          ? nextVariants.reduce((sum, v) => sum + v.stock, 0)
-          : p.stock + params.delta;
-        return {...p, stock: nextStock, variants: nextVariants, updatedAt: new Date().toISOString()};
-      }),
-    );
-
-    const movement: StockMovement = {
-      id: `sm-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-      shopId: params.shopId,
-      productId: product.id,
-      productName: product.name.en,
-      variantId: params.variantId,
-      variantName: product.variants.find((v) => v.id === params.variantId)?.name,
-      movementType: params.movementType,
-      quantity: params.delta,
-      reference: params.reference,
-      createdBy: `${currentProfile.firstName} ${currentProfile.lastName || ''}`.trim(),
-      createdAt: new Date().toISOString(),
-    };
-    setStockMovements((prev) => [movement, ...prev]);
-    pushToast('success', 'Inventory adjusted and logged.');
-    return {ok: true};
   };
 
-  const saveCategory = (cat: Category) => {
+  const saveCategory = async (cat: Category) => {
+    const token = ownerBearerTokenRef.current;
+    if (!token) return;
+    const res = await fetch('/api/owner/categories', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      body: JSON.stringify(cat),
+    });
+    const data = (await res.json().catch(() => ({}))) as {category?: Category; error?: string};
+    if (!res.ok || !data.category) {
+      pushToast('error', data.error || 'Could not save category.');
+      return;
+    }
     setCategories((prev) =>
-      prev.some((c) => c.id === cat.id) ? prev.map((c) => (c.id === cat.id ? cat : c)) : [...prev, cat],
+      prev.some((c) => c.id === data.category!.id)
+        ? prev.map((c) => (c.id === data.category!.id ? data.category! : c))
+        : [...prev, data.category!],
     );
     pushToast('success', 'Category saved.');
   };
 
-  const deleteCategory = (id: string) => {
+  const deleteCategory = async (id: string) => {
+    const token = ownerBearerTokenRef.current;
+    if (!token) return;
+    const res = await fetch(`/api/owner/categories/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: {Authorization: `Bearer ${token}`},
+    });
+    if (!res.ok) {
+      pushToast('error', 'Could not delete category.');
+      return;
+    }
     setCategories((prev) => prev.filter((c) => c.id !== id));
     pushToast('info', 'Category removed.');
   };
 
-  const saveCoupon = (coupon: Coupon) => {
+  const saveCoupon = async (coupon: Coupon) => {
+    const token = ownerBearerTokenRef.current;
+    if (!token) return;
+    const res = await fetch('/api/owner/coupons', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      body: JSON.stringify(coupon),
+    });
+    const data = (await res.json().catch(() => ({}))) as {coupon?: Coupon; error?: string};
+    if (!res.ok || !data.coupon) {
+      pushToast('error', data.error || 'Could not save coupon.');
+      return;
+    }
     setCoupons((prev) =>
-      prev.some((c) => c.id === coupon.id)
-        ? prev.map((c) => (c.id === coupon.id ? coupon : c))
-        : [...prev, coupon],
+      prev.some((c) => c.id === data.coupon!.id)
+        ? prev.map((c) => (c.id === data.coupon!.id ? data.coupon! : c))
+        : [...prev, data.coupon!],
     );
     pushToast('success', 'Coupon saved.');
   };
 
-  const saveShippingMethod = (method: ShippingMethod) => {
+  const saveShippingMethod = async (method: ShippingMethod) => {
+    const token = ownerBearerTokenRef.current;
+    if (!token) return;
+    const res = await fetch('/api/owner/shipping-methods', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      body: JSON.stringify(method),
+    });
+    const data = (await res.json().catch(() => ({}))) as {shippingMethod?: ShippingMethod; error?: string};
+    if (!res.ok || !data.shippingMethod) {
+      pushToast('error', data.error || 'Could not save shipping method.');
+      return;
+    }
     setShippingMethods((prev) =>
-      prev.some((m) => m.id === method.id)
-        ? prev.map((m) => (m.id === method.id ? method : m))
-        : [...prev, method],
+      prev.some((m) => m.id === data.shippingMethod!.id)
+        ? prev.map((m) => (m.id === data.shippingMethod!.id ? data.shippingMethod! : m))
+        : [...prev, data.shippingMethod!],
     );
     pushToast('success', 'Shipping method saved.');
   };
 
-  const saveDeliveryZone = (zone: DeliveryZone) => {
+  const saveDeliveryZone = async (zone: DeliveryZone) => {
+    const token = ownerBearerTokenRef.current;
+    if (!token) return;
+    const res = await fetch('/api/owner/delivery-zones', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      body: JSON.stringify(zone),
+    });
+    const data = (await res.json().catch(() => ({}))) as {deliveryZone?: DeliveryZone; error?: string};
+    if (!res.ok || !data.deliveryZone) {
+      pushToast('error', data.error || 'Could not save delivery zone.');
+      return;
+    }
     setDeliveryZones((prev) =>
-      prev.some((z) => z.id === zone.id) ? prev.map((z) => (z.id === zone.id ? zone : z)) : [...prev, zone],
+      prev.some((z) => z.id === data.deliveryZone!.id)
+        ? prev.map((z) => (z.id === data.deliveryZone!.id ? data.deliveryZone! : z))
+        : [...prev, data.deliveryZone!],
     );
     pushToast('success', 'Delivery zone saved.');
   };
 
-  const saveBanner = (banner: Banner) => {
+  const saveBanner = async (banner: Banner) => {
+    const token = ownerBearerTokenRef.current;
+    if (!token) return;
+    const res = await fetch('/api/owner/banners', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      body: JSON.stringify(banner),
+    });
+    const data = (await res.json().catch(() => ({}))) as {banner?: Banner; error?: string};
+    if (!res.ok || !data.banner) {
+      pushToast('error', data.error || 'Could not save banner.');
+      return;
+    }
     setBanners((prev) =>
-      prev.some((b) => b.id === banner.id)
-        ? prev.map((b) => (b.id === banner.id ? banner : b))
-        : [...prev, banner],
+      prev.some((b) => b.id === data.banner!.id)
+        ? prev.map((b) => (b.id === data.banner!.id ? data.banner! : b))
+        : [...prev, data.banner!],
     );
     pushToast('success', 'Banner saved.');
   };
 
-  // Authoritative Guest Checkout Transaction
+  // Public Storefront Checkout & Tracking
+  const validateCouponPublic: AppContextValue['validateCouponPublic'] = async (shopId, code, subtotal) => {
+    try {
+      const res = await fetch('/api/public/coupons/validate', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({shopId, code, subtotal}),
+      });
+      return (await res.json()) as {valid: boolean; discountAmount: number; code?: string; error?: string};
+    } catch {
+      return {valid: false, discountAmount: 0, error: 'Unable to validate coupon.'};
+    }
+  };
+
   const submitGuestOrder: AppContextValue['submitGuestOrder'] = async (input) => {
     if (!isOnline) {
       return {ok: false, error: 'Order placement requires an active internet connection to verify stock and pricing.'};
     }
-
-    const replay = orderIdempotencyRef.current.get(input.idempotencyKey);
-    if (replay) {
-      return {ok: true, order: replay};
-    }
-
     const shopCart = cart.filter((c) => c.shopId === input.shopId);
     if (shopCart.length === 0) {
       return {ok: false, error: 'Your cart is empty.'};
     }
 
-    // Server-side price & stock validation
-    const orderItems: Order['items'] = [];
-    let subtotal = 0;
-
-    for (const item of shopCart) {
-      const serverProduct = products.find(
-        (p) => p.id === item.productId && p.shopId === input.shopId && p.status === 'active',
-      );
-      if (!serverProduct) {
-        return {ok: false, error: `Product "${item.productName.en}" is no longer available.`};
-      }
-      const serverVariant = item.variantId
-        ? serverProduct.variants.find((v) => v.id === item.variantId)
-        : undefined;
-      const availableStock = serverVariant ? serverVariant.stock : serverProduct.stock;
-      if (item.quantity > availableStock) {
-        return {ok: false, error: `Insufficient stock for ${serverProduct.name.en} (only ${availableStock} left).`};
-      }
-      const authoritativeUnitPrice = serverVariant
-        ? serverVariant.price
-        : (serverProduct.salePrice ?? serverProduct.regularPrice);
-      const lineTotal = Number((authoritativeUnitPrice * item.quantity).toFixed(2));
-      subtotal += lineTotal;
-      orderItems.push({
-        id: `oi-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        productId: serverProduct.id,
-        variantId: serverVariant?.id,
-        productName: serverProduct.name,
-        variantName: serverVariant?.name,
-        sku: serverVariant?.sku || serverProduct.sku,
-        unitPrice: authoritativeUnitPrice,
-        quantity: item.quantity,
-        discount: 0,
-        total: lineTotal,
+    try {
+      const res = await fetch('/api/public/orders', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          ...input,
+          items: shopCart.map((c) => ({
+            productId: c.productId,
+            variantId: c.variantId,
+            quantity: c.quantity,
+          })),
+        }),
       });
+      const data = (await res.json()) as {ok?: boolean; order?: Order; error?: string};
+      if (!res.ok || !data.order) {
+        return {ok: false, error: data.error || 'Order submission failed.'};
+      }
+      setSharedOrder(data.order);
+      if (ownerBearerTokenRef.current && ownerShopId === input.shopId) {
+        await hydrateOwnerWorkspace(ownerBearerTokenRef.current);
+      } else {
+        await refreshPublicBootstrap();
+      }
+      await clearCart();
+      return {ok: true, order: data.order};
+    } catch {
+      return {ok: false, error: 'Unable to submit order to server.'};
     }
-
-    const shipMethod = shippingMethods.find(
-      (m) => m.id === input.shippingMethodId && m.shopId === input.shopId,
-    );
-    const zoneMatch = deliveryZones.find(
-      (z) => z.shopId === input.shopId && z.district === input.district && z.active,
-    );
-    const shippingFee = shipMethod?.type === 'pickup' ? 0 : (zoneMatch?.fee ?? shipMethod?.baseFee ?? 0);
-
-    let discountAmount = 0;
-    let appliedCoupon: Coupon | undefined;
-    if (input.couponCode?.trim()) {
-      const code = input.couponCode.trim().toUpperCase();
-      appliedCoupon = coupons.find((c) => c.shopId === input.shopId && c.code === code && c.active);
-      if (!appliedCoupon) {
-        return {ok: false, error: `Coupon "${code}" is invalid or inactive.`};
-      }
-      if (appliedCoupon.usedCount >= appliedCoupon.maxUses) {
-        return {ok: false, error: `Coupon "${code}" usage limit reached.`};
-      }
-      if (new Date(appliedCoupon.expiresAt).getTime() < Date.now()) {
-        return {ok: false, error: `Coupon "${code}" has expired.`};
-      }
-      if (subtotal < appliedCoupon.minOrderAmount) {
-        return {ok: false, error: `Minimum order for "${code}" is $${appliedCoupon.minOrderAmount.toFixed(2)}.`};
-      }
-      discountAmount =
-        appliedCoupon.discountType === 'percentage'
-          ? Number(((subtotal * appliedCoupon.discountValue) / 100).toFixed(2))
-          : Math.min(subtotal, appliedCoupon.discountValue);
-    }
-
-    const total = Number(Math.max(0, subtotal + shippingFee - discountAmount).toFixed(2));
-    const shop = shops.find((s) => s.id === input.shopId);
-    const prefix = (shop?.logoText || 'ORD').toUpperCase();
-    const orderNumber = `${prefix}-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 8999)}`;
-    const trackingToken = `TRK-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
-
-    // Atomic stock deduction
-    for (const oi of orderItems) {
-      adjustStock({
-        shopId: input.shopId,
-        productId: oi.productId,
-        variantId: oi.variantId,
-        delta: -oi.quantity,
-        movementType: 'order_deduction',
-        reference: orderNumber,
-      });
-    }
-
-    if (appliedCoupon) {
-      setCoupons((prev) =>
-        prev.map((c) => (c.id === appliedCoupon!.id ? {...c, usedCount: c.usedCount + 1} : c)),
-      );
-    }
-
-    const now = new Date().toISOString();
-    const paymentStatus: Order['paymentStatus'] =
-      input.paymentMethod === 'qr' && input.receiptImageData
-        ? 'Pending Verification'
-        : 'Unpaid';
-
-    const newOrder: Order = {
-      id: `ord-${Date.now()}`,
-      shopId: input.shopId,
-      orderNumber,
-      trackingToken,
-      customerName: input.customerName.trim(),
-      customerPhone: input.customerPhone.trim(),
-      customerTelegram: input.customerTelegram?.trim() || undefined,
-      deliveryAddress: input.deliveryAddress.trim(),
-      province: input.province,
-      district: input.district,
-      notes: input.notes?.trim(),
-      shippingMethodId: input.shippingMethodId,
-      shippingMethodName: shipMethod?.name.en || 'Delivery',
-      couponCode: appliedCoupon?.code,
-      subtotal,
-      shippingFee,
-      discountAmount,
-      total,
-      status: 'Pending',
-      paymentMethod: input.paymentMethod,
-      paymentStatus, // Never marked Paid on upload!
-      receiptImageData: input.receiptImageData,
-      receiptUploadedAt: input.receiptImageData ? now : undefined,
-      idempotencyKey: input.idempotencyKey,
-      items: orderItems,
-      history: [
-        {
-          id: `h-${Date.now()}`,
-          fromStatus: 'Created',
-          toStatus: 'Pending',
-          changedBy: 'Guest Checkout',
-          note:
-            input.paymentMethod === 'qr'
-              ? 'Order placed with QR receipt pending owner verification'
-              : input.paymentMethod === 'admin_link'
-                ? 'Order created with shareable items link for Admin confirmation'
-                : 'Direct purchase (COD) order placed (Unpaid)',
-          createdAt: now,
-        },
-      ],
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    orderIdempotencyRef.current.set(input.idempotencyKey, newOrder);
-    setOrders((prev) => [newOrder, ...prev]);
-
-    setCustomers((prev) => {
-      const existing = prev.find((c) => c.shopId === input.shopId && c.phone === newOrder.customerPhone);
-      if (existing) {
-        return prev.map((c) =>
-          c.id === existing.id
-            ? {...c, ordersCount: c.ordersCount + 1, totalSpent: c.totalSpent + total, lastOrderAt: now}
-            : c,
-        );
-      }
-      return [
-        {
-          id: `cust-${Date.now()}`,
-          shopId: input.shopId,
-          name: newOrder.customerName,
-          phone: newOrder.customerPhone,
-          province: newOrder.province,
-          district: newOrder.district,
-          address: newOrder.deliveryAddress,
-          ordersCount: 1,
-          totalSpent: total,
-          lastOrderAt: now,
-        },
-        ...prev,
-      ];
-    });
-
-    // Deduplicated notification + ready-to-send Telegram payment link & item summary
-    const eventKey = `new_order:${newOrder.id}`;
-    const paymentLinkUrl = shop
-      ? buildOrderShareUrl(shop.slug, newOrder.orderNumber, newOrder.trackingToken, {pay: true})
-      : '';
-    const telegramMessage = shop
-      ? buildCustomerPaymentTelegramMessage(shop, newOrder, paymentLinkUrl)
-      : '';
-    const telegramHref = shop
-      ? buildCustomerTelegramSendHref(newOrder.customerTelegram, paymentLinkUrl, telegramMessage)
-      : '';
-
-    setNotifications((prev) => {
-      if (prev.some((n) => n.eventKey === eventKey)) return prev;
-      const itemsToAdd: NotificationItem[] = [
-        {
-          id: `notif-${Date.now()}`,
-          shopId: input.shopId,
-          channel: 'in_app',
-          type: 'new_order',
-          title: {km: `ការបញ្ជាទិញថ្មី ${orderNumber}`, en: `New Order ${orderNumber}`},
-          message: {
-            km: `អតិថិជន ${newOrder.customerName} បានបញ្ជាទិញទឹកប្រាក់ $${total.toFixed(2)}`,
-            en: `${newOrder.customerName} placed an order for $${total.toFixed(2)}`,
-          },
-          read: false,
-          eventKey,
-          orderId: newOrder.id,
-          createdAt: now,
-        },
-      ];
-      if (shop && shop.autoSendTelegramOrderSummary !== false) {
-        itemsToAdd.unshift({
-          id: `notif-tg-${Date.now()}`,
-          shopId: input.shopId,
-          channel: 'telegram',
-          type: 'new_order',
-          title: {
-            km: `ផ្ញើ Link បង់ប្រាក់តាម Telegram · ${orderNumber}`,
-            en: `Send Telegram Payment Link · ${orderNumber}`,
-          },
-          message: {
-            km: `បញ្ជីទំនិញ និង Link បង់ប្រាក់ផ្ទាល់សម្រាប់ ${newOrder.customerName} រួចរាល់`,
-            en: `Direct payment link & item summary ready for ${newOrder.customerName}`,
-          },
-          read: false,
-          eventKey: `tg_dispatch:${newOrder.id}`,
-          orderId: newOrder.id,
-          actionUrl: telegramHref,
-          actionPayload: telegramMessage,
-          createdAt: now,
-        });
-      }
-      return [...itemsToAdd, ...prev];
-    });
-
-    await clearCart();
-    return {ok: true, order: newOrder};
   };
 
-  const transitionOrderStatus = (orderId: string, toStatus: OrderStatus, note = '') => {
-    const order = orders.find((o) => o.id === orderId);
-    if (!order) return {ok: false, error: 'Order not found.'};
-    const allowed = VALID_ORDER_TRANSITIONS[order.status] || [];
-    if (!allowed.includes(toStatus)) {
-      return {ok: false, error: `Invalid transition from ${order.status} to ${toStatus}.`};
-    }
-
-    // Explicit cancellation / refund stock restoration
-    if (toStatus === 'Cancelled' || toStatus === 'Refunded') {
-      for (const item of order.items) {
-        adjustStock({
-          shopId: order.shopId,
-          productId: item.productId,
-          variantId: item.variantId,
-          delta: item.quantity,
-          movementType: toStatus === 'Cancelled' ? 'cancel_restore' : 'refund_restore',
-          reference: order.orderNumber,
-        });
+  const fetchSharedOrderByToken = useCallback(
+    async (shopSlug: string, orderNumber: string, token: string): Promise<Order | null> => {
+      if (!shopSlug || !orderNumber || !token) return null;
+      setSharedOrderLoading(true);
+      try {
+        const params = new URLSearchParams({shopSlug, orderNumber, token});
+        const res = await fetch(`/api/public/orders/by-token?${params.toString()}`);
+        if (!res.ok) {
+          setSharedOrder(null);
+          return null;
+        }
+        const data = (await res.json()) as {ok?: boolean; order?: Order; shop?: Shop};
+        if (data.shop) {
+          setShops((prev) =>
+            prev.some((s) => s.id === data.shop!.id)
+              ? prev.map((s) => (s.id === data.shop!.id ? data.shop! : s))
+              : [data.shop!, ...prev],
+          );
+        }
+        if (data.order) {
+          setSharedOrder(data.order);
+          return data.order;
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        setSharedOrderLoading(false);
       }
-    }
+    },
+    [],
+  );
 
-    const now = new Date().toISOString();
-    setOrders((prev) =>
-      prev.map((o) =>
-        o.id === orderId
-          ? {
-              ...o,
-              status: toStatus,
-              paymentStatus: toStatus === 'Refunded' ? 'Refunded' : o.paymentStatus,
-              updatedAt: now,
-              history: [
-                ...o.history,
-                {
-                  id: `h-${Date.now()}`,
-                  fromStatus: o.status,
-                  toStatus,
-                  changedBy: `${currentProfile.firstName} ${currentProfile.lastName || ''}`.trim(),
-                  note: note || `Status updated to ${toStatus}`,
-                  createdAt: now,
-                },
-              ],
-            }
-          : o,
-      ),
-    );
-    pushToast('success', `Order ${order.orderNumber} updated to ${toStatus}.`);
+  useEffect(() => {
+    if (sharedOrderRef?.shopSlug && sharedOrderRef.orderNumber && sharedOrderRef.token) {
+      void fetchSharedOrderByToken(
+        sharedOrderRef.shopSlug,
+        sharedOrderRef.orderNumber,
+        sharedOrderRef.token,
+      );
+    } else {
+      setSharedOrder(null);
+    }
+  }, [sharedOrderRef, fetchSharedOrderByToken]);
+
+  const uploadOrderReceipt: AppContextValue['uploadOrderReceipt'] = async (
+    shopSlug,
+    orderNumber,
+    token,
+    receiptImageData,
+  ) => {
+    try {
+      const res = await fetch('/api/public/orders/upload-receipt', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({shopSlug, orderNumber, token, receiptImageData}),
+      });
+      const data = (await res.json()) as {ok?: boolean; order?: Order; error?: string};
+      if (!res.ok || !data.order) {
+        pushToast('error', data.error || 'Could not upload receipt.');
+        return {ok: false, error: data.error};
+      }
+      setSharedOrder(data.order);
+      if (ownerBearerTokenRef.current && ownerShopId === data.order.shopId) {
+        setOrders((prev) => prev.map((o) => (o.id === data.order!.id ? data.order! : o)));
+      }
+      pushToast('success', 'Receipt uploaded! Pending shop owner verification.');
+      return {ok: true};
+    } catch {
+      return {ok: false, error: 'Unable to reach server.'};
+    }
+  };
+
+  const trackOrderPublic: AppContextValue['trackOrderPublic'] = async (
+    shopSlug,
+    orderNumber,
+    phoneOrToken,
+  ) => {
+    try {
+      const res = await fetch('/api/public/orders/track', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({shopSlug, orderNumber, phoneOrToken}),
+      });
+      return (await res.json()) as {ok: boolean; error?: string; summary?: PublicTrackSummary};
+    } catch {
+      return {ok: false, error: 'Unable to reach tracking server.'};
+    }
+  };
+
+  // Owner Order & Notification Management
+  const transitionOrderStatus: AppContextValue['transitionOrderStatus'] = async (
+    orderId,
+    toStatus,
+    note = '',
+  ) => {
+    const token = ownerBearerTokenRef.current;
+    if (!token) return {ok: false, error: 'Owner authentication required.'};
+    const res = await fetch(`/api/owner/orders/${encodeURIComponent(orderId)}/transition`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      body: JSON.stringify({toStatus, note}),
+    });
+    const data = (await res.json().catch(() => ({}))) as {order?: Order; error?: string};
+    if (!res.ok || !data.order) {
+      pushToast('error', data.error || 'Could not update order status.');
+      return {ok: false, error: data.error};
+    }
+    setOrders((prev) => prev.map((o) => (o.id === data.order!.id ? data.order! : o)));
+    if (toStatus === 'Cancelled' || toStatus === 'Refunded') {
+      await hydrateOwnerWorkspace(token);
+    }
+    pushToast('success', `Order ${data.order.orderNumber} updated to ${toStatus}.`);
     return {ok: true};
   };
 
-  const verifyOrderPayment = (
-    orderId: string,
-    decision: 'approved' | 'rejected' | 'cod_collected',
+  const verifyOrderPayment: AppContextValue['verifyOrderPayment'] = async (
+    orderId,
+    decision,
     note = '',
   ) => {
-    const now = new Date().toISOString();
-    const verifier = `${currentProfile.firstName} ${currentProfile.lastName || ''}`.trim();
-    setOrders((prev) =>
-      prev.map((o) => {
-        if (o.id !== orderId) return o;
-        const nextPayStatus: Order['paymentStatus'] =
-          decision === 'rejected' ? 'Rejected' : 'Paid';
-        const nextStatus: OrderStatus =
-          decision === 'approved' && o.status === 'Pending' ? 'Confirmed' : o.status;
-        return {
-          ...o,
-          status: nextStatus,
-          paymentStatus: nextPayStatus,
-          verifiedBy: verifier,
-          verifiedAt: now,
-          verificationNote: note,
-          updatedAt: now,
-          history: [
-            ...o.history,
-            {
-              id: `h-${Date.now()}`,
-              fromStatus: o.status,
-              toStatus: nextStatus,
-              changedBy: verifier,
-              note:
-                decision === 'approved'
-                  ? `Payment Approved${note ? `: ${note}` : ''}`
-                  : decision === 'rejected'
-                    ? `Payment Rejected${note ? `: ${note}` : ''}`
-                    : `Direct / COD Payment Collected${note ? `: ${note}` : ''}`,
-              createdAt: now,
-            },
-          ],
-        };
-      }),
-    );
+    const token = ownerBearerTokenRef.current;
+    if (!token) return;
+    const res = await fetch(`/api/owner/orders/${encodeURIComponent(orderId)}/verify-payment`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      body: JSON.stringify({decision, note}),
+    });
+    const data = (await res.json().catch(() => ({}))) as {order?: Order; error?: string};
+    if (!res.ok || !data.order) {
+      pushToast('error', data.error || 'Could not verify payment.');
+      return;
+    }
+    setOrders((prev) => prev.map((o) => (o.id === data.order!.id ? data.order! : o)));
     pushToast('success', 'Payment verification recorded.');
   };
 
-  const markOrderTelegramSent = (orderId: string, customerTelegram?: string) => {
-    const now = new Date().toISOString();
-    const sender = `${currentProfile.firstName} ${currentProfile.lastName || ''}`.trim();
-    setOrders((prev) =>
-      prev.map((o) =>
-        o.id === orderId
-          ? {
-              ...o,
-              customerTelegram: customerTelegram?.trim() || o.customerTelegram,
-              telegramDispatchAt: now,
-              updatedAt: now,
-              history: [
-                ...o.history,
-                {
-                  id: `h-${Date.now()}`,
-                  fromStatus: o.status,
-                  toStatus: o.status,
-                  changedBy: sender,
-                  note: `Sent direct payment link & item summary via Telegram${customerTelegram ? ` (${customerTelegram})` : ''}`,
-                  createdAt: now,
-                },
-              ],
-            }
-          : o,
-      ),
-    );
+  const markOrderTelegramSent: AppContextValue['markOrderTelegramSent'] = async (
+    orderId,
+    customerTelegram,
+  ) => {
+    const token = ownerBearerTokenRef.current;
+    if (!token) return;
+    const res = await fetch(`/api/owner/orders/${encodeURIComponent(orderId)}/telegram-dispatch`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      body: JSON.stringify({customerTelegram}),
+    });
+    const data = (await res.json().catch(() => ({}))) as {order?: Order; error?: string};
+    if (!res.ok || !data.order) {
+      pushToast('error', data.error || 'Could not log Telegram dispatch.');
+      return;
+    }
+    setOrders((prev) => prev.map((o) => (o.id === data.order!.id ? data.order! : o)));
     setNotifications((prev) =>
       prev.map((n) => (n.orderId === orderId && n.channel === 'telegram' ? {...n, read: true} : n)),
     );
     pushToast('success', 'Telegram payment link & item summary dispatched.');
   };
 
-  const uploadOrderReceipt = (orderId: string, receiptImageData: string) => {
-    const now = new Date().toISOString();
-    setOrders((prev) =>
-      prev.map((o) =>
-        o.id === orderId
-          ? {
-              ...o,
-              paymentMethod: 'qr',
-              paymentStatus: 'Pending Verification',
-              receiptImageData,
-              receiptUploadedAt: now,
-              updatedAt: now,
-              history: [
-                ...o.history,
-                {
-                  id: `h-${Date.now()}`,
-                  fromStatus: o.status,
-                  toStatus: o.status,
-                  changedBy: 'Customer Payment Link',
-                  note: 'Customer uploaded QR payment receipt via direct payment link',
-                  createdAt: now,
-                },
-              ],
-            }
-          : o,
-      ),
-    );
-    pushToast('success', 'Receipt uploaded! Pending shop owner verification.');
+  const markNotificationRead = async (id: string) => {
+    const token = ownerBearerTokenRef.current;
+    setNotifications((prev) => prev.map((n) => (n.id === id ? {...n, read: true} : n)));
+    if (!token) return;
+    await fetch(`/api/owner/notifications/${encodeURIComponent(id)}/read`, {
+      method: 'POST',
+      headers: {Authorization: `Bearer ${token}`},
+    }).catch(() => {});
   };
 
-  const trackOrderPublic: AppContextValue['trackOrderPublic'] = (shopSlug, orderNumber, phoneOrToken) => {
-    const now = Date.now();
-    trackingHitsRef.current.timestamps = trackingHitsRef.current.timestamps.filter((t) => now - t < 60_000);
-    if (trackingHitsRef.current.timestamps.length >= 15) {
-      return {ok: false, error: 'Rate limit exceeded. Please wait a moment before tracking again.'};
+  const submitSubscriptionPayment: AppContextValue['submitSubscriptionPayment'] = async (
+    _shopId,
+    planId,
+    receiptPreview,
+  ) => {
+    const token = ownerBearerTokenRef.current;
+    if (!token) return {ok: false, error: 'Owner authentication required.'};
+    const res = await fetch('/api/owner/subscription-payments', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      body: JSON.stringify({planId, receiptPreview}),
+    });
+    const data = (await res.json().catch(() => ({}))) as {payment?: PlatformPayment; error?: string};
+    if (!res.ok || !data.payment) {
+      pushToast('error', data.error || 'Could not submit subscription receipt.');
+      return {ok: false, error: data.error};
     }
-    trackingHitsRef.current.timestamps.push(now);
-
-    const shop = shops.find((s) => s.slug === shopSlug);
-    if (!shop) return {ok: false, error: 'Shop not found.'};
-
-    const match = orders.find(
-      (o) =>
-        o.shopId === shop.id &&
-        o.orderNumber.toLowerCase() === orderNumber.trim().toLowerCase() &&
-        (o.customerPhone.replace(/\s+/g, '') === phoneOrToken.replace(/\s+/g, '') ||
-          o.trackingToken.toLowerCase() === phoneOrToken.trim().toLowerCase()),
-    );
-
-    if (!match) {
-      return {ok: false, error: 'No matching order found. Check order number and phone or tracking token.'};
-    }
-
-    return {
-      ok: true,
-      summary: {
-        orderNumber: match.orderNumber,
-        shopName: shop.name,
-        status: match.status,
-        paymentStatus: match.paymentStatus,
-        createdAt: match.createdAt,
-        itemsSummary: match.items.map((i) => `${i.quantity}x ${i.productName.en}`).join(', '),
-        total: match.total,
-        currency: shop.currency,
-        exchangeRate: shop.exchangeRate,
-      },
-    };
-  };
-
-  const submitSubscriptionPayment = (shopId: string, planId: string, receiptPreview: string) => {
-    const shop = shops.find((s) => s.id === shopId);
-    const plan = plans.find((p) => p.id === planId);
-    if (!shop || !plan) return;
-    const sub = subscriptions.find((s) => s.shopId === shopId);
-    const pp: PlatformPayment = {
-      id: `pp-${Date.now()}`,
-      shopId,
-      shopName: shop.name.en,
-      subscriptionId: sub?.id || `sub-${shopId}`,
-      planName: `${plan.name.en} ($${plan.priceMonthly}/mo)`,
-      amount: plan.priceMonthly,
-      status: 'Pending Verification',
-      receiptPreview,
-      submittedAt: new Date().toISOString(),
-    };
-    setPlatformPayments((prev) => [pp, ...prev]);
+    setPlatformPayments((prev) => [data.payment!, ...prev]);
     pushToast('info', 'Subscription receipt submitted for Super Admin review.');
+    return {ok: true};
   };
 
-    const mergeAdminAuditLogs = useCallback((incoming: AdminLog[]) => {
-      if (!incoming.length) return;
-      setAdminLogs((prev) => {
-        const seen = new Set<string>();
-        const merged: AdminLog[] = [];
-        for (const item of [...incoming, ...prev]) {
-          if (!seen.has(item.id)) {
-            seen.add(item.id);
-            merged.push(item);
-          }
-        }
-        return merged.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-      });
-    }, []);
-
-    const syncServerAuditLogs = useCallback(
-      async (token: string) => {
-        try {
-          const res = await fetch('/api/admin/audit-logs', {
-            headers: {Authorization: `Bearer ${token}`},
-          });
-          if (!res.ok) return;
-          const data = (await res.json()) as {logs?: AdminLog[]};
-          if (Array.isArray(data.logs)) {
-            mergeAdminAuditLogs(data.logs);
-          }
-        } catch {
-          // Offline or server unavailable; local log cache remains intact
-        }
-      },
-      [mergeAdminAuditLogs],
-    );
-
-    const refreshAdminBootstrapStatus = useCallback(async () => {
-      try {
-        const token = adminBearerTokenRef.current;
-        const res = await fetch('/api/admin/bootstrap/status', {
-          headers: token ? {Authorization: `Bearer ${token}`} : undefined,
-        });
-        if (!res.ok) return null;
-        const status = (await res.json()) as AdminBootstrapStatus;
-        setAdminBootstrapStatus(status);
-        if (!status.verified && token) {
-          adminBearerTokenRef.current = null;
-          setAdminBearerToken(null);
-          setAdminSessionExpiresAt(null);
-        }
-        return status;
-      } catch {
-        return null;
-      }
-    }, []);
-
-    const recordAdminAudit: AppContextValue['recordAdminAudit'] = useCallback(
-      async (entry) => {
-        const tempId = `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        const actorName =
-          `${currentProfile.firstName} ${currentProfile.lastName || ''}`.trim() || 'Super Admin';
-        const clientLog: AdminLog = {
-          id: tempId,
-          actorName,
-          action: entry.action,
-          targetType: entry.targetType,
-          targetId: entry.targetId,
-          details: entry.details,
-          severity: entry.severity || 'info',
-          source: 'client',
-          createdAt: new Date().toISOString(),
-        };
-        setAdminLogs((prev) => [clientLog, ...prev]);
-
-        const token = adminBearerTokenRef.current;
-        if (!token) return;
-
-        try {
-          const res = await fetch('/api/admin/audit-logs', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({
-              action: entry.action,
-              targetType: entry.targetType,
-              targetId: entry.targetId,
-              details: entry.details,
-              severity: entry.severity || 'info',
-            }),
-          });
-          if (res.ok) {
-            const data = (await res.json()) as {entry?: AdminLog};
-            if (data.entry) {
-              setAdminLogs((prev) => prev.map((l) => (l.id === tempId ? data.entry! : l)));
-            }
-          }
-        } catch {
-          // Keep client audit log entry if request fails transiently
-        }
-      },
-      [currentProfile.firstName, currentProfile.lastName],
-    );
-
-    const claimAdminBootstrap: AppContextValue['claimAdminBootstrap'] = async (passcode, actorName) => {
-      const adminProf = profiles.find((p) => p.role === 'super_admin');
-      const resolvedActor = actorName?.trim() || adminProf?.firstName || 'Vannak Admin';
-      try {
-        const res = await fetch('/api/admin/bootstrap/claim', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({passcode, actorName: resolvedActor}),
-        });
-        const data = (await res.json()) as {
-          ok?: boolean;
-          token?: string;
-          expiresAt?: string;
-          error?: string;
-          auditEntry?: AdminLog;
-        };
-        if (!res.ok || !data.token) {
-          return {ok: false, error: data.error || 'Failed to claim Super Admin credentials.'};
-        }
-        adminBearerTokenRef.current = data.token;
-        setAdminBearerToken(data.token);
-        setAdminSessionExpiresAt(data.expiresAt || null);
-        if (adminProf) {
-          setCurrentProfileId(adminProf.id);
-        }
-        if (data.auditEntry) {
-          mergeAdminAuditLogs([data.auditEntry]);
-        }
-        await refreshAdminBootstrapStatus();
-        await syncServerAuditLogs(data.token);
-        pushToast('success', 'Super Admin bootstrap passcode claimed and verified.');
-        return {ok: true};
-      } catch {
-        return {ok: false, error: 'Unable to reach verification server.'};
-      }
-    };
-
-    const verifyAdminBootstrap: AppContextValue['verifyAdminBootstrap'] = async (passcode) => {
-      const adminProf = profiles.find((p) => p.role === 'super_admin');
-      const resolvedActor = adminProf?.firstName || 'Vannak Admin';
-      try {
-        const res = await fetch('/api/admin/auth/verify', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({passcode, actorName: resolvedActor}),
-        });
-        const data = (await res.json()) as {
-          ok?: boolean;
-          token?: string;
-          expiresAt?: string;
-          error?: string;
-          auditEntry?: AdminLog;
-        };
-        if (!res.ok || !data.token) {
-          if (data.auditEntry) {
-            mergeAdminAuditLogs([data.auditEntry]);
-          }
-          return {ok: false, error: data.error || 'Invalid Super Admin bootstrap credentials.'};
-        }
-        adminBearerTokenRef.current = data.token;
-        setAdminBearerToken(data.token);
-        setAdminSessionExpiresAt(data.expiresAt || null);
-        if (adminProf) {
-          setCurrentProfileId(adminProf.id);
-        }
-        if (data.auditEntry) {
-          mergeAdminAuditLogs([data.auditEntry]);
-        }
-        await refreshAdminBootstrapStatus();
-        await syncServerAuditLogs(data.token);
-        pushToast('success', 'Super Admin session verified.');
-        return {ok: true};
-      } catch {
-        return {ok: false, error: 'Unable to reach verification server.'};
-      }
-    };
-
-    const lockAdminConsole = async (returnToHub = true) => {
-      const token = adminBearerTokenRef.current;
-      if (token) {
-        try {
-          const res = await fetch('/api/admin/auth/logout', {
-            method: 'POST',
-            headers: {Authorization: `Bearer ${token}`},
-          });
-          if (res.ok) {
-            const data = (await res.json()) as {auditEntry?: AdminLog};
-            if (data.auditEntry) {
-              mergeAdminAuditLogs([data.auditEntry]);
-            }
-          }
-        } catch {
-          // Proceed with local lock even if network request fails
-        }
-      }
-      adminBearerTokenRef.current = null;
-      setAdminBearerToken(null);
-      setAdminSessionExpiresAt(null);
-      const firstOwner = profiles.find((p) => p.role === 'shop_owner');
-      if (firstOwner) {
-        setCurrentProfileId(firstOwner.id);
-      }
-      await refreshAdminBootstrapStatus();
-      if (returnToHub) {
-        setWorkspace('hub');
-      }
-      pushToast('info', 'Super Admin session locked.');
-    };
-
-    const reviewPlatformPayment = (paymentId: string, decision: 'Paid' | 'Rejected', note = '') => {
-    if (!adminBearerTokenRef.current || currentProfile.role !== 'super_admin') {
-      pushToast('error', 'Super Admin verification required.');
+  const addSupportTicket = async (_shopId: string, subject: string, message: string) => {
+    const token = ownerBearerTokenRef.current;
+    if (!token) return;
+    const res = await fetch('/api/owner/tickets', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      body: JSON.stringify({subject, message}),
+    });
+    const data = (await res.json().catch(() => ({}))) as {ticket?: SupportTicket; error?: string};
+    if (!res.ok || !data.ticket) {
+      pushToast('error', data.error || 'Could not submit ticket.');
       return;
     }
-    const reviewer = `${currentProfile.firstName} ${currentProfile.lastName || ''}`.trim();
-    const now = new Date().toISOString();
-    const target = platformPayments.find((p) => p.id === paymentId);
-    if (!target) return;
-
-    setPlatformPayments((prev) =>
-      prev.map((p) =>
-        p.id === paymentId
-          ? {...p, status: decision, reviewedBy: reviewer, reviewedAt: now, note}
-          : p,
-      ),
-    );
-
-    if (decision === 'Paid') {
-      const matchedPlan = plans.find((pl) => target.planName.includes(pl.name.en));
-      if (matchedPlan) {
-        setSubscriptions((prev) =>
-          prev.map((s) =>
-            s.shopId === target.shopId
-              ? {
-                  ...s,
-                  planId: matchedPlan.id,
-                  status: 'active',
-                  startsAt: now,
-                  endsAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-                }
-              : s,
-          ),
-        );
-      }
-    }
-
-    void recordAdminAudit({
-      action: decision === 'Paid' ? 'APPROVE_PLATFORM_PAYMENT' : 'REJECT_PLATFORM_PAYMENT',
-      targetType: 'platform_payment',
-      targetId: paymentId,
-      details: `${decision} $${target.amount.toFixed(2)} for ${target.shopName}${note ? ` (${note})` : ''}`,
-      severity: decision === 'Paid' ? 'info' : 'warning',
-    });
-    pushToast('success', `Platform payment marked ${decision}.`);
-  };
-
-  const toggleShopStatusAdmin = (shopId: string, status: Shop['status']) => {
-    if (!adminBearerTokenRef.current || currentProfile.role !== 'super_admin') {
-      pushToast('error', 'Super Admin verification required.');
-      return;
-    }
-    setShops((prev) => prev.map((s) => (s.id === shopId ? {...s, status} : s)));
-    void recordAdminAudit({
-      action: `SET_SHOP_STATUS_${status.toUpperCase()}`,
-      targetType: 'shop',
-      targetId: shopId,
-      details: `Updated shop status to ${status} (business data preserved)`,
-      severity: status === 'suspended' ? 'warning' : 'info',
-    });
-    pushToast('info', `Shop status set to ${status}.`);
-  };
-
-  const updateShopAdmin = (shopId: string, patch: Partial<Shop>) => {
-    if (!adminBearerTokenRef.current || currentProfile.role !== 'super_admin') {
-      return {ok: false, error: 'Super Admin verification required.'};
-    }
-    const res = updateShop(shopId, patch);
-    if (res.ok) {
-      void recordAdminAudit({
-        action: 'ADMIN_EDIT_SHOP',
-        targetType: 'shop',
-        targetId: shopId,
-        details: `Super Admin updated shop details (${patch.slug || shopId})`,
-        severity: 'warning',
-      });
-    }
-    return res;
-  };
-
-  const addSupportTicket = (shopId: string, subject: string, message: string) => {
-    const shop = shops.find((s) => s.id === shopId);
-    setTickets((prev) => [
-      {
-        id: `tkt-${Date.now()}`,
-        shopId,
-        shopName: shop?.name.en || 'Shop',
-        subject,
-        message,
-        status: 'open',
-        createdAt: new Date().toISOString(),
-      },
-      ...prev,
-    ]);
+    setTickets((prev) => [data.ticket!, ...prev]);
     pushToast('success', 'Support ticket submitted.');
   };
 
-  const resolveTicketAdmin = (ticketId: string, reply: string) => {
-    if (!adminBearerTokenRef.current || currentProfile.role !== 'super_admin') {
+  // Super Admin Authentication & Persisted Governance Actions
+  const mergeAdminAuditLogs = useCallback((incoming: AdminLog[]) => {
+    if (!incoming.length) return;
+    setAdminLogs((prev) => {
+      const seen = new Set<string>();
+      const merged: AdminLog[] = [];
+      for (const item of [...incoming, ...prev]) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          merged.push(item);
+        }
+      }
+      return merged.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    });
+  }, []);
+
+  const refreshAdminBootstrapStatus = useCallback(async () => {
+    try {
+      const token = adminBearerTokenRef.current;
+      const res = await fetch('/api/admin/bootstrap/status', {
+        headers: token ? {Authorization: `Bearer ${token}`} : undefined,
+      });
+      if (!res.ok) return null;
+      const status = (await res.json()) as AdminBootstrapStatus;
+      setAdminBootstrapStatus(status);
+      if (status.claimedBy) setAdminActorName(status.claimedBy);
+      if (!status.verified && token) {
+        adminBearerTokenRef.current = null;
+        setAdminBearerToken(null);
+        setAdminSessionExpiresAt(null);
+      }
+      return status;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const recordAdminAudit: AppContextValue['recordAdminAudit'] = useCallback(async (entry) => {
+    const token = adminBearerTokenRef.current;
+    if (!token) return;
+    try {
+      const res = await fetch('/api/admin/audit-logs', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(entry),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {entry?: AdminLog};
+        if (data.entry) {
+          setAdminLogs((prev) => [data.entry!, ...prev]);
+        }
+      }
+    } catch {
+      // Ignore transient network error
+    }
+  }, []);
+
+  const claimAdminBootstrap: AppContextValue['claimAdminBootstrap'] = async (passcode, actorName) => {
+    const resolvedActor = actorName?.trim() || 'Super Admin';
+    try {
+      const res = await fetch('/api/admin/bootstrap/claim', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({passcode, actorName: resolvedActor}),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        token?: string;
+        expiresAt?: string;
+        error?: string;
+        auditEntry?: AdminLog;
+      };
+      if (!res.ok || !data.token) {
+        return {ok: false, error: data.error || 'Failed to claim Super Admin credentials.'};
+      }
+      adminBearerTokenRef.current = data.token;
+      setAdminBearerToken(data.token);
+      setAdminSessionExpiresAt(data.expiresAt || null);
+      setAdminActorName(resolvedActor);
+      await Promise.all([refreshAdminBootstrapStatus(), hydrateAdminConsole(data.token)]);
+      if (data.auditEntry) mergeAdminAuditLogs([data.auditEntry]);
+      pushToast('success', 'Super Admin bootstrap passcode claimed and verified.');
+      return {ok: true};
+    } catch {
+      return {ok: false, error: 'Unable to reach verification server.'};
+    }
+  };
+
+  const verifyAdminBootstrap: AppContextValue['verifyAdminBootstrap'] = async (passcode) => {
+    try {
+      const res = await fetch('/api/admin/auth/verify', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({passcode, actorName: adminActorName}),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        token?: string;
+        expiresAt?: string;
+        error?: string;
+        auditEntry?: AdminLog;
+      };
+      if (!res.ok || !data.token) {
+        if (data.auditEntry) mergeAdminAuditLogs([data.auditEntry]);
+        return {ok: false, error: data.error || 'Invalid Super Admin bootstrap credentials.'};
+      }
+      adminBearerTokenRef.current = data.token;
+      setAdminBearerToken(data.token);
+      setAdminSessionExpiresAt(data.expiresAt || null);
+      await Promise.all([refreshAdminBootstrapStatus(), hydrateAdminConsole(data.token)]);
+      if (data.auditEntry) mergeAdminAuditLogs([data.auditEntry]);
+      pushToast('success', 'Super Admin session verified.');
+      return {ok: true};
+    } catch {
+      return {ok: false, error: 'Unable to reach verification server.'};
+    }
+  };
+
+  const lockAdminConsole = async (returnToHub = true) => {
+    const token = adminBearerTokenRef.current;
+    if (token) {
+      await fetch('/api/admin/auth/logout', {
+        method: 'POST',
+        headers: {Authorization: `Bearer ${token}`},
+      }).catch(() => {});
+    }
+    adminBearerTokenRef.current = null;
+    setAdminBearerToken(null);
+    setAdminSessionExpiresAt(null);
+    setProfiles([]);
+    setAdminLogs([]);
+    setTickets([]);
+    setPlatformPayments([]);
+    setSubscriptions([]);
+    await Promise.all([refreshAdminBootstrapStatus(), refreshPublicBootstrap()]);
+    if (returnToHub) {
+      setWorkspace('hub');
+    }
+    pushToast('info', 'Super Admin session locked.');
+  };
+
+  const updateShopAdmin: AppContextValue['updateShopAdmin'] = async (shopId, patch) => {
+    const token = adminBearerTokenRef.current;
+    if (!token) return {ok: false, error: 'Super Admin verification required.'};
+    const res = await fetch(`/api/admin/shops/${encodeURIComponent(shopId)}`, {
+      method: 'PATCH',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      body: JSON.stringify(patch),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      shop?: Shop;
+      auditEntry?: AdminLog;
+      error?: string;
+    };
+    if (!res.ok || !data.shop) {
+      return {ok: false, error: data.error || 'Could not update shop.'};
+    }
+    setShops((prev) => prev.map((s) => (s.id === data.shop!.id ? data.shop! : s)));
+    if (data.auditEntry) mergeAdminAuditLogs([data.auditEntry]);
+    pushToast('success', 'Shop details updated.');
+    return {ok: true};
+  };
+
+  const toggleShopStatusAdmin = async (shopId: string, status: Shop['status']) => {
+    const token = adminBearerTokenRef.current;
+    if (!token) {
       pushToast('error', 'Super Admin verification required.');
       return;
     }
-    const target = tickets.find((t) => t.id === ticketId);
-    setTickets((prev) =>
-      prev.map((t) => (t.id === ticketId ? {...t, status: 'resolved', reply} : t)),
-    );
-    void recordAdminAudit({
-      action: 'RESOLVE_SUPPORT_TICKET',
-      targetType: 'support_ticket',
-      targetId: ticketId,
-      details: `Resolved ticket "${target?.subject || ticketId}" for ${target?.shopName || 'shop'}`,
-      severity: 'info',
+    const res = await fetch(`/api/admin/shops/${encodeURIComponent(shopId)}/status`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      body: JSON.stringify({status}),
     });
+    const data = (await res.json().catch(() => ({}))) as {
+      shop?: Shop;
+      auditEntry?: AdminLog;
+      error?: string;
+    };
+    if (!res.ok || !data.shop) {
+      pushToast('error', data.error || 'Could not update shop status.');
+      return;
+    }
+    setShops((prev) => prev.map((s) => (s.id === data.shop!.id ? data.shop! : s)));
+    if (data.auditEntry) mergeAdminAuditLogs([data.auditEntry]);
+    pushToast('info', `Shop status set to ${status}.`);
+  };
+
+  const savePlanAdmin: AppContextValue['savePlanAdmin'] = async (planId, patch) => {
+    const token = adminBearerTokenRef.current;
+    if (!token) return {ok: false, error: 'Super Admin verification required.'};
+    const res = await fetch(`/api/admin/plans/${encodeURIComponent(planId)}`, {
+      method: 'PATCH',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      body: JSON.stringify(patch),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      plan?: SubscriptionPlan;
+      auditEntry?: AdminLog;
+      error?: string;
+    };
+    if (!res.ok || !data.plan) {
+      return {ok: false, error: data.error || 'Could not save plan.'};
+    }
+    setPlans((prev) => prev.map((p) => (p.id === data.plan!.id ? data.plan! : p)));
+    if (data.auditEntry) mergeAdminAuditLogs([data.auditEntry]);
+    pushToast('success', `Saved configurable plan "${data.plan.name.en}".`);
+    return {ok: true};
+  };
+
+  const reviewPlatformPayment = async (
+    paymentId: string,
+    decision: 'Paid' | 'Rejected',
+    note = '',
+  ) => {
+    const token = adminBearerTokenRef.current;
+    if (!token) {
+      pushToast('error', 'Super Admin verification required.');
+      return;
+    }
+    const res = await fetch(`/api/admin/platform-payments/${encodeURIComponent(paymentId)}/review`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      body: JSON.stringify({decision, note}),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      payment?: PlatformPayment;
+      subscriptions?: Subscription[];
+      auditEntry?: AdminLog;
+      error?: string;
+    };
+    if (!res.ok || !data.payment) {
+      pushToast('error', data.error || 'Could not review payment.');
+      return;
+    }
+    setPlatformPayments((prev) => prev.map((p) => (p.id === data.payment!.id ? data.payment! : p)));
+    if (data.subscriptions) setSubscriptions(data.subscriptions);
+    if (data.auditEntry) mergeAdminAuditLogs([data.auditEntry]);
+    pushToast('success', `Platform payment marked ${decision}.`);
+  };
+
+  const resolveTicketAdmin = async (ticketId: string, reply: string) => {
+    const token = adminBearerTokenRef.current;
+    if (!token) {
+      pushToast('error', 'Super Admin verification required.');
+      return;
+    }
+    const res = await fetch(`/api/admin/tickets/${encodeURIComponent(ticketId)}/resolve`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      body: JSON.stringify({reply}),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ticket?: SupportTicket;
+      auditEntry?: AdminLog;
+      error?: string;
+    };
+    if (!res.ok || !data.ticket) {
+      pushToast('error', data.error || 'Could not resolve ticket.');
+      return;
+    }
+    setTickets((prev) => prev.map((t) => (t.id === data.ticket!.id ? data.ticket! : t)));
+    if (data.auditEntry) mergeAdminAuditLogs([data.auditEntry]);
     pushToast('success', 'Support ticket resolved.');
   };
 
-  const markNotificationRead = (id: string) => {
-    setNotifications((prev) => prev.map((n) => (n.id === id ? {...n, read: true} : n)));
-  };
-
-  const simulateServerVersionBump = (productId: string) => {
-    setProducts((prev) =>
-      prev.map((p) => (p.id === productId ? {...p, version: p.version + 1, regularPrice: p.regularPrice + 0.5} : p)),
-    );
-    pushToast('info', 'Simulated remote server edit (+1 version, +$0.50 price) for conflict testing.');
+  const saveSystemSettingsAdmin: AppContextValue['saveSystemSettingsAdmin'] = async (patch) => {
+    const token = adminBearerTokenRef.current;
+    if (!token) return {ok: false, error: 'Super Admin verification required.'};
+    const res = await fetch('/api/admin/settings', {
+      method: 'PATCH',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      body: JSON.stringify(patch),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      systemSettings?: SystemSettings;
+      auditEntry?: AdminLog;
+      error?: string;
+    };
+    if (!res.ok || !data.systemSettings) {
+      return {ok: false, error: data.error || 'Could not update settings.'};
+    }
+    setSystemSettings(data.systemSettings);
+    if (data.auditEntry) mergeAdminAuditLogs([data.auditEntry]);
+    pushToast('success', 'System settings updated.');
+    return {ok: true};
   };
 
   return (
@@ -1814,20 +1908,32 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         setActiveStoreSlug,
         sharedOrderRef,
         setSharedOrderRef,
+        sharedOrder,
+        sharedOrderLoading,
+        fetchSharedOrderByToken,
+        bootstrapLoading,
+        refreshPublicBootstrap,
+        systemSettings,
         currentProfile,
-        switchProfile,
-        registerTelegramUser,
+        ownerVerified: Boolean(ownerBearerToken && ownerProfile && ownerShopId),
+        ownerDirectory,
+        ownerRecoveryCode,
+        clearOwnerRecoveryCode: () => setOwnerRecoveryCode(null),
+        refreshOwnerDirectory,
+        loginShopOwner,
+        claimStarterShopOwner,
+        authenticateTelegramWebApp,
         autoContinueWithTelegram,
+        createShopFromWizard,
+        changeOwnerPassword,
+        logoutShopOwner,
         isOnline,
-        simulatedOffline,
-        setSimulatedOffline,
         syncOutbox,
         lastSyncedAt,
         isSyncing,
         triggerSyncNow,
         resolveSyncConflict,
         shopTypes,
-        setShopTypes,
         profiles,
         shops,
         currentOwnerShop,
@@ -1857,7 +1963,6 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         updateCartQuantity,
         removeFromCart,
         clearCart,
-        createShopFromWizard,
         updateShop,
         saveProduct,
         archiveProduct,
@@ -1869,6 +1974,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         saveShippingMethod,
         saveDeliveryZone,
         saveBanner,
+        validateCouponPublic,
         submitGuestOrder,
         transitionOrderStatus,
         verifyOrderPayment,
@@ -1876,20 +1982,21 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         uploadOrderReceipt,
         trackOrderPublic,
         submitSubscriptionPayment,
-        reviewPlatformPayment,
-        toggleShopStatusAdmin,
-        updateShopAdmin,
         addSupportTicket,
-        resolveTicketAdmin,
         markNotificationRead,
-        simulateServerVersionBump,
-        adminVerified: Boolean(adminBearerToken && currentProfile.role === 'super_admin'),
+        adminVerified: Boolean(adminBearerToken),
         adminSessionExpiresAt,
         adminBootstrapStatus,
         refreshAdminBootstrapStatus,
         claimAdminBootstrap,
         verifyAdminBootstrap,
         lockAdminConsole,
+        updateShopAdmin,
+        toggleShopStatusAdmin,
+        savePlanAdmin,
+        reviewPlatformPayment,
+        resolveTicketAdmin,
+        saveSystemSettingsAdmin,
         recordAdminAudit,
         toasts,
         pushToast,

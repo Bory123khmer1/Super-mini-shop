@@ -10,25 +10,21 @@ export const RoleHubView: React.FC = () => {
   const {
     shops,
     products,
-    profiles,
-    currentProfile,
-    switchProfile,
-    autoContinueWithTelegram,
+    bootstrapLoading,
     setWorkspace,
     setActiveStoreSlug,
     shopTypes,
   } = useApp();
+
+  const defaultStoreSlug =
+    shops.find((s) => s.status === 'active')?.slug || shops[0]?.slug || 'bory-coffee';
 
   const launchStorefront = (slug: string) => {
     setActiveStoreSlug(slug);
     setWorkspace('storefront');
   };
 
-  const launchOwner = async () => {
-    if (currentProfile.role !== 'shop_owner') {
-      const firstOwner = profiles.find((p) => p.role === 'shop_owner');
-      if (firstOwner) await switchProfile(firstOwner.id);
-    }
+  const launchOwner = () => {
     setWorkspace('owner');
   };
 
@@ -37,19 +33,6 @@ export const RoleHubView: React.FC = () => {
   };
 
   const launchAutoTelegramShop = () => {
-    // If user is on default demo profile or super_admin, auto-connect a fresh Telegram merchant and auto-create their shop.
-    // If already switched to an auto-created Telegram user, respect 1 Telegram User = 1 Shop and resume their shop.
-    if (currentProfile.id !== 'prof-owner-1' && currentProfile.role === 'shop_owner') {
-      autoContinueWithTelegram({
-        telegramUserId: currentProfile.telegramUserId,
-        username: currentProfile.username,
-        firstName: currentProfile.firstName,
-        lastName: currentProfile.lastName,
-        phone: currentProfile.phone,
-      });
-    } else {
-      autoContinueWithTelegram();
-    }
     setWorkspace('onboarding');
   };
 
@@ -70,7 +53,7 @@ export const RoleHubView: React.FC = () => {
             <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-[#6c7496]">
               <button
                 type="button"
-                onClick={() => launchStorefront('bory-coffee')}
+                onClick={() => launchStorefront(defaultStoreSlug)}
                 className="hover:text-[#544ee8] transition-colors whitespace-nowrap shrink-0"
               >
                 {t('hub.roleStorefront')}
@@ -211,47 +194,53 @@ export const RoleHubView: React.FC = () => {
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            {shops.map((shop) => {
-              const typeCfg = shopTypes.find((st) => st.slug === shop.shopTypeSlug);
-              const shopProductCount = products.filter(
-                (p) => p.shopId === shop.id && p.status === 'active',
-              ).length;
-              return (
-                <div
-                  key={shop.id}
-                  className="soft-card flex flex-col overflow-hidden"
-                >
-                  <div className="aspect-video w-full bg-[#eef0ff] overflow-hidden">
-                    <SafeImage src={shop.bannerUrl} alt={pick(shop.name)} fallbackLabel={pick(shop.name)} />
-                  </div>
-                  <div className="flex flex-1 flex-col justify-between p-5">
-                    <div>
-                      <div className="flex items-center gap-2 text-xs text-[#7880a0]">
-                        <span>{typeCfg ? pick(typeCfg.name) : shop.shopTypeSlug}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="tabular-nums">{shop.currency}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="tabular-nums">{shopProductCount} items</span>
+            {bootstrapLoading && shops.length === 0 ? (
+              <div className="soft-card col-span-full p-8 text-center text-sm text-[#7880a0]">
+                Loading live storefronts from server...
+              </div>
+            ) : (
+              shops.map((shop) => {
+                const typeCfg = shopTypes.find((st) => st.slug === shop.shopTypeSlug);
+                const shopProductCount = products.filter(
+                  (p) => p.shopId === shop.id && p.status === 'active',
+                ).length;
+                return (
+                  <div
+                    key={shop.id}
+                    className="soft-card flex flex-col overflow-hidden"
+                  >
+                    <div className="aspect-video w-full bg-[#eef0ff] overflow-hidden">
+                      <SafeImage src={shop.bannerUrl} alt={pick(shop.name)} fallbackLabel={pick(shop.name)} />
+                    </div>
+                    <div className="flex flex-1 flex-col justify-between p-5">
+                      <div>
+                        <div className="flex items-center gap-2 text-xs text-[#7880a0]">
+                          <span>{typeCfg ? pick(typeCfg.name) : shop.shopTypeSlug}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="tabular-nums">{shop.currency}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="tabular-nums">{shopProductCount} items</span>
+                        </div>
+                        <h3 className="mt-1.5 text-base font-bold text-[#1e2547]">{pick(shop.name)}</h3>
+                        <p className="mt-1 text-sm text-[#6c7496] line-clamp-2">{pick(shop.description)}</p>
                       </div>
-                      <h3 className="mt-1.5 text-base font-bold text-[#1e2547]">{pick(shop.name)}</h3>
-                      <p className="mt-1 text-sm text-[#6c7496] line-clamp-2">{pick(shop.description)}</p>
-                    </div>
 
-                    <div className="mt-5 flex items-center justify-between pt-3 border-t border-[#eef0ff]">
-                      <span className="font-mono text-xs text-[#7880a0]">/shop/{shop.slug}</span>
-                      <button
-                        type="button"
-                        disabled={shop.status !== 'active'}
-                        onClick={() => launchStorefront(shop.slug)}
-                        className="soft-btn-primary min-h-[40px] rounded-full px-4 py-2 text-xs font-semibold disabled:opacity-40 whitespace-nowrap shrink-0"
-                      >
-                        {shop.status === 'active' ? t('hub.visitShop') : shop.status}
-                      </button>
+                      <div className="mt-5 flex items-center justify-between pt-3 border-t border-[#eef0ff]">
+                        <span className="font-mono text-xs text-[#7880a0]">/shop/{shop.slug}</span>
+                        <button
+                          type="button"
+                          disabled={shop.status !== 'active'}
+                          onClick={() => launchStorefront(shop.slug)}
+                          className="soft-btn-primary min-h-[40px] rounded-full px-4 py-2 text-xs font-semibold disabled:opacity-40 whitespace-nowrap shrink-0"
+                        >
+                          {shop.status === 'active' ? t('hub.visitShop') : shop.status}
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })
+            )}
           </div>
         </section>
       </main>

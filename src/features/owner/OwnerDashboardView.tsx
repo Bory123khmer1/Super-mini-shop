@@ -14,14 +14,18 @@ import {
   HelpCircle,
   Home,
   Image,
+  KeyRound,
   LayoutDashboard,
   Link2,
   Lock,
+  LogOut,
   Menu,
   Package,
   Search,
   Send,
   Settings,
+  ShieldAlert,
+  ShieldCheck,
   ShoppingCart,
   Sparkles,
   Store,
@@ -45,6 +49,7 @@ import {
   buildCustomerTelegramSendHref,
   buildOrderShareUrl,
 } from '../../lib/orderLink';
+import {sanitizeSafeHref} from '../../lib/sanitize';
 import {useApp} from '../../stores/AppContext';
 import {
   OwnerCategoriesModule,
@@ -84,8 +89,12 @@ export const OwnerDashboardView: React.FC = () => {
     setActiveStoreSlug,
     currentOwnerShop,
     currentProfile,
-    profiles,
-    switchProfile,
+    ownerVerified,
+    ownerDirectory,
+    loginShopOwner,
+    claimStarterShopOwner,
+    authenticateTelegramWebApp,
+    logoutShopOwner,
     products,
     orders,
     notifications,
@@ -99,12 +108,44 @@ export const OwnerDashboardView: React.FC = () => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [showNotifications, setShowNotifications] = useState(false);
 
+  // Owner Sign-In / First-Time Starter Claim state
+  const [authMode, setAuthMode] = useState<'login' | 'claim'>('login');
+  const [loginUsername, setLoginUsername] = useState('');
+  const [claimShopId, setClaimShopId] = useState('');
+  const [passcodeInput, setPasscodeInput] = useState('');
+  const [confirmPasscodeInput, setConfirmPasscodeInput] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
+
+  const tgWebAppInitData = useMemo(() => {
+    const tg = (
+      window as Window & {
+        Telegram?: {WebApp?: {initData?: string}};
+      }
+    ).Telegram?.WebApp;
+    return tg?.initData || '';
+  }, []);
+
   useEffect(() => {
     if (ownerInitialTab) {
       setActiveTab(ownerInitialTab as OwnerTab);
       setOwnerInitialTab(null);
     }
   }, [ownerInitialTab, setOwnerInitialTab]);
+
+  useEffect(() => {
+    if (!loginUsername && ownerDirectory.length > 0) {
+      const firstUnclaimed = ownerDirectory.find((d) => !d.hasPassword);
+      if (firstUnclaimed) {
+        setAuthMode('claim');
+        setClaimShopId(firstUnclaimed.shopId);
+        setLoginUsername(firstUnclaimed.username);
+      } else {
+        setLoginUsername(ownerDirectory[0].username);
+        setClaimShopId(ownerDirectory[0].shopId);
+      }
+    }
+  }, [ownerDirectory, loginUsername]);
 
   // Interactive sliders in dashboard overview
   const [goalTarget, setGoalTarget] = useState(500);
@@ -129,7 +170,6 @@ export const OwnerDashboardView: React.FC = () => {
     {id: 'support', label: t('nav.support'), icon: HelpCircle},
   ];
 
-  const ownerProfiles = profiles.filter((p) => p.role === 'shop_owner');
   const shopOrders = useMemo(
     () => (currentOwnerShop ? orders.filter((o) => o.shopId === currentOwnerShop.id) : []),
     [orders, currentOwnerShop],
@@ -158,17 +198,285 @@ export const OwnerDashboardView: React.FC = () => {
     return Array.from(tally.values()).sort((a, b) => b.rev - a.rev).slice(0, 5);
   }, [shopOrders, pick]);
 
-  if (!currentOwnerShop) {
+  const handleOwnerAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    const trimmedPass = passcodeInput.trim();
+    if (!trimmedPass) {
+      setAuthError('Please enter your owner access passcode.');
+      return;
+    }
+    if (authMode === 'claim') {
+      if (trimmedPass.length < 6) {
+        setAuthError('Passcode must be at least 6 characters.');
+        return;
+      }
+      if (trimmedPass !== confirmPasscodeInput.trim()) {
+        setAuthError('Passcode confirmation does not match.');
+        return;
+      }
+      if (!claimShopId) {
+        setAuthError('Please choose a shop to claim.');
+        return;
+      }
+      setAuthLoading(true);
+      const res = await claimStarterShopOwner(claimShopId, trimmedPass);
+      setAuthLoading(false);
+      if (!res.ok) {
+        setAuthError(res.error || 'Could not claim shop.');
+        return;
+      }
+      setPasscodeInput('');
+      setConfirmPasscodeInput('');
+      return;
+    }
+
+    if (!loginUsername.trim()) {
+      setAuthError('Please enter your merchant @username.');
+      return;
+    }
+    setAuthLoading(true);
+    const res = await loginShopOwner(loginUsername.trim(), trimmedPass);
+    setAuthLoading(false);
+    if (!res.ok) {
+      setAuthError(res.error || 'Invalid credentials.');
+      return;
+    }
+    setPasscodeInput('');
+  };
+
+  if (!ownerVerified || !currentOwnerShop) {
+    const selectedClaimEntry = ownerDirectory.find((d) => d.shopId === claimShopId);
     return (
-      <div className="min-h-screen bg-[#eceffd] p-8">
-        <div className="mx-auto max-w-xl">
-          <EmptyState
-            title="No shop created yet for this Telegram account"
-            description="Complete the 10-step Shop Creation Wizard to launch your storefront."
-            actionLabel="Launch Shop Wizard"
-            onAction={() => setWorkspace('onboarding')}
-          />
-        </div>
+      <div className="min-h-screen bg-[#eceffd] text-[#1e2547] flex flex-col">
+        <header className="px-4 lg:px-6 pt-3 pb-2">
+          <div className="soft-card-sm mx-auto max-w-5xl flex items-center justify-between px-4 py-2.5">
+            <button
+              type="button"
+              onClick={() => setWorkspace('hub')}
+              className="text-xs font-semibold text-[#7880a0] hover:text-[#544ee8]"
+            >
+              ← {t('nav.hub')}
+            </button>
+            <LanguageToggle />
+          </div>
+        </header>
+
+        <main className="flex-1 flex items-center justify-center p-4">
+          <div className="mx-auto grid w-full max-w-4xl grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <div className="lg:col-span-7 soft-card p-6 sm:p-7 space-y-5">
+              <div className="flex items-center gap-3">
+                <div className="soft-icon-tile-solid flex h-11 w-11 shrink-0 items-center justify-center">
+                  <KeyRound className="h-5 w-5" />
+                </div>
+                <div>
+                  <h1 className="text-lg font-bold text-[#1e2547]">Shop Owner Sign-In</h1>
+                  <p className="text-xs text-[#6c7496]">
+                    Verified bearer session required · Strictly isolated to your own shop records
+                  </p>
+                </div>
+              </div>
+
+              {tgWebAppInitData && (
+                <button
+                  type="button"
+                  disabled={authLoading}
+                  onClick={async () => {
+                    setAuthLoading(true);
+                    const res = await authenticateTelegramWebApp(tgWebAppInitData);
+                    setAuthLoading(false);
+                    if (!res.ok) setAuthError(res.error || 'Telegram authentication failed.');
+                  }}
+                  className="soft-btn-primary w-full inline-flex items-center justify-center gap-2 rounded-full py-2.5 text-xs font-bold"
+                >
+                  <Send className="h-3.5 w-3.5" /> Sign in with Telegram Mini App
+                </button>
+              )}
+
+              {ownerDirectory.length > 0 && (
+                <div className="space-y-2">
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-[#7880a0]">
+                    Select Merchant Account
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {ownerDirectory.map((acc) => {
+                      const active =
+                        (authMode === 'claim' && claimShopId === acc.shopId) ||
+                        (authMode === 'login' && loginUsername === acc.username);
+                      return (
+                        <button
+                          key={acc.shopId}
+                          type="button"
+                          onClick={() => {
+                            setAuthError(null);
+                            setPasscodeInput('');
+                            setConfirmPasscodeInput('');
+                            if (!acc.hasPassword) {
+                              setAuthMode('claim');
+                              setClaimShopId(acc.shopId);
+                              setLoginUsername(acc.username);
+                            } else {
+                              setAuthMode('login');
+                              setClaimShopId(acc.shopId);
+                              setLoginUsername(acc.username);
+                            }
+                          }}
+                          className={`rounded-2xl p-3 text-left text-xs transition-all ${
+                            active
+                              ? 'bg-[#eef0ff] ring-2 ring-[#5b5fef]'
+                              : 'bg-[#f4f6ff] hover:bg-[#eef0ff]/70'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-[#1e2547] truncate">{pick(acc.shopName)}</span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-bold shrink-0 ${
+                                acc.hasPassword
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : 'bg-amber-50 text-amber-800'
+                              }`}
+                            >
+                              {acc.hasPassword ? 'Protected' : 'Claim Passcode'}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 font-mono text-[11px] text-[#544ee8]">@{acc.username}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex gap-2 border-b border-[#eef0ff] pb-3 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('login');
+                    setAuthError(null);
+                  }}
+                  className={`rounded-full px-4 py-1.5 font-semibold ${
+                    authMode === 'login' ? 'soft-btn-primary' : 'soft-btn-secondary'
+                  }`}
+                >
+                  Sign In (@username + Passcode)
+                </button>
+                {ownerDirectory.some((d) => !d.hasPassword) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode('claim');
+                      setAuthError(null);
+                    }}
+                    className={`rounded-full px-4 py-1.5 font-semibold ${
+                      authMode === 'claim' ? 'soft-btn-primary' : 'soft-btn-secondary'
+                    }`}
+                  >
+                    First-Time Claim
+                  </button>
+                )}
+              </div>
+
+              <form onSubmit={handleOwnerAuthSubmit} className="space-y-3 text-xs">
+                {authMode === 'login' ? (
+                  <div>
+                    <label className="block font-semibold text-[#4b5378]">Telegram Username</label>
+                    <input
+                      value={loginUsername}
+                      onChange={(e) => setLoginUsername(e.target.value)}
+                      placeholder="@bory_shop"
+                      required
+                      className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                    />
+                  </div>
+                ) : (
+                  <div className="rounded-2xl bg-amber-50 border border-amber-200 p-3 text-amber-900">
+                    Set an access passcode for{' '}
+                    <strong>{selectedClaimEntry ? pick(selectedClaimEntry.shopName) : 'this shop'}</strong> (@
+                    {selectedClaimEntry?.username || loginUsername}). Once claimed, future logins require this passcode.
+                  </div>
+                )}
+
+                <div>
+                  <label className="block font-semibold text-[#4b5378]">
+                    {authMode === 'claim' ? 'Create Access Passcode (min 6 chars)' : 'Access Passcode / Recovery Code'}
+                  </label>
+                  <input
+                    type="password"
+                    value={passcodeInput}
+                    onChange={(e) => {
+                      setPasscodeInput(e.target.value);
+                      if (authError) setAuthError(null);
+                    }}
+                    placeholder={authMode === 'claim' ? 'Minimum 6 characters' : 'Enter shop owner passcode'}
+                    required
+                    className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                  />
+                </div>
+
+                {authMode === 'claim' && (
+                  <div>
+                    <label className="block font-semibold text-[#4b5378]">Confirm Access Passcode</label>
+                    <input
+                      type="password"
+                      value={confirmPasscodeInput}
+                      onChange={(e) => {
+                        setConfirmPasscodeInput(e.target.value);
+                        if (authError) setAuthError(null);
+                      }}
+                      placeholder="Re-enter passcode"
+                      required
+                      className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                    />
+                  </div>
+                )}
+
+                {authError && (
+                  <div className="flex items-start gap-2 rounded-2xl bg-rose-50 border border-rose-200 p-3 text-rose-800">
+                    <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>{authError}</span>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={authLoading}
+                  className="soft-btn-primary w-full rounded-full py-3 text-xs font-bold disabled:opacity-50"
+                >
+                  {authLoading
+                    ? 'Verifying...'
+                    : authMode === 'claim'
+                      ? 'Claim Passcode & Open Dashboard'
+                      : 'Sign In to Owner Dashboard'}
+                </button>
+              </form>
+            </div>
+
+            <div className="lg:col-span-5 soft-card p-6 space-y-4">
+              <div className="soft-icon-tile flex h-11 w-11 items-center justify-center">
+                <Sparkles className="h-5 w-5" />
+              </div>
+              <h2 className="text-base font-bold text-[#1e2547]">New Merchant? Auto-Create Shop</h2>
+              <p className="text-xs text-[#7880a0] leading-relaxed">
+                Launch a brand-new persistent storefront with 1-click Telegram setup or our 10-step wizard, complete with your own KHQR payment upload and isolated inventory ledger.
+              </p>
+              <button
+                type="button"
+                onClick={() => setWorkspace('onboarding')}
+                className="soft-btn-primary w-full rounded-full py-2.5 text-xs font-bold"
+              >
+                Continue with Telegram · Auto Setup →
+              </button>
+              {ownerVerified && !currentOwnerShop && (
+                <EmptyState
+                  title="No shop linked yet"
+                  description="Create your storefront to unlock the Owner Dashboard."
+                  actionLabel="Launch Wizard"
+                  onAction={() => setWorkspace('onboarding')}
+                />
+              )}
+            </div>
+          </div>
+        </main>
       </div>
     );
   }
@@ -213,18 +521,19 @@ export const OwnerDashboardView: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
-            <select
-              aria-label="Switch Shop Owner Account"
-              value={currentProfile.id}
-              onChange={(e) => switchProfile(e.target.value)}
-              className="hidden md:block rounded-xl bg-[#f4f6ff] px-3 py-1.5 text-xs font-semibold text-[#544ee8] focus:outline-none"
+            <span className="hidden md:inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-700">
+              <ShieldCheck className="h-3.5 w-3.5" />
+              @{currentProfile.username}
+            </span>
+            <button
+              type="button"
+              onClick={() => void logoutShopOwner(true)}
+              className="soft-btn-secondary inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+              title="Sign out of owner session"
             >
-              {ownerProfiles.map((op) => (
-                <option key={op.id} value={op.id}>
-                  @{op.username}
-                </option>
-              ))}
-            </select>
+              <LogOut className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Sign Out</span>
+            </button>
 
             <div className="relative">
               <button
@@ -261,35 +570,39 @@ export const OwnerDashboardView: React.FC = () => {
                           <div className="font-semibold">{pick(n.title)}</div>
                           <div className="mt-0.5">{pick(n.message)}</div>
                         </button>
-                        {n.actionUrl && (
-                          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                            <a
-                              href={n.actionUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              onClick={() => {
-                                if (n.actionPayload) navigator.clipboard?.writeText(n.actionPayload);
-                                if (n.orderId) markOrderTelegramSent(n.orderId);
-                                else markNotificationRead(n.id);
-                              }}
-                              className="soft-btn-primary inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold"
-                            >
-                              <Send className="h-3 w-3" /> Send via Telegram
-                            </a>
-                            {n.actionPayload && (
-                              <button
-                                type="button"
+                        {n.actionUrl && (() => {
+                          const safeActionUrl = sanitizeSafeHref(n.actionUrl);
+                          if (!safeActionUrl) return null;
+                          return (
+                            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                              <a
+                                href={safeActionUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
                                 onClick={() => {
-                                  navigator.clipboard?.writeText(n.actionPayload || '');
-                                  pushToast('success', 'Payment link & item summary copied.');
+                                  if (n.actionPayload) navigator.clipboard?.writeText(n.actionPayload);
+                                  if (n.orderId) void markOrderTelegramSent(n.orderId);
+                                  else void markNotificationRead(n.id);
                                 }}
-                                className="soft-btn-secondary inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+                                className="soft-btn-primary inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold"
                               >
-                                <Copy className="h-3 w-3" /> Copy
-                              </button>
-                            )}
-                          </div>
-                        )}
+                                <Send className="h-3 w-3" /> Send via Telegram
+                              </a>
+                              {n.actionPayload && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    navigator.clipboard?.writeText(n.actionPayload || '');
+                                    pushToast('success', 'Payment link & item summary copied.');
+                                  }}
+                                  className="soft-btn-secondary inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+                                >
+                                  <Copy className="h-3 w-3" /> Copy
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </div>
                     ))}
                   </div>
@@ -605,7 +918,7 @@ export const OwnerDashboardView: React.FC = () => {
                           {pay: true},
                         );
                         const tgMsg = buildCustomerPaymentTelegramMessage(currentOwnerShop, o, payUrl);
-                        const tgHref = buildCustomerTelegramSendHref(o.customerTelegram, payUrl, tgMsg);
+                        const tgHref = sanitizeSafeHref(buildCustomerTelegramSendHref(o.customerTelegram, payUrl, tgMsg));
                         return (
                           <div key={o.id} className="flex flex-wrap items-center justify-between gap-2 py-3">
                             <div>
@@ -613,20 +926,22 @@ export const OwnerDashboardView: React.FC = () => {
                               <span className="ml-2 text-[#7880a0]">{o.customerName} · {formatDate(o.createdAt)}</span>
                             </div>
                             <div className="flex items-center gap-2.5 tabular-nums">
-                              <a
-                                href={tgHref}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={() => {
-                                  navigator.clipboard?.writeText(tgMsg);
-                                  markOrderTelegramSent(o.id);
-                                }}
-                                title="Send direct payment link & item summary via Telegram"
-                                className="soft-btn-secondary inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold"
-                              >
-                                <Send className="h-3 w-3 text-[#544ee8]" />
-                                <span>{o.telegramDispatchAt ? 'Resend TG' : 'Telegram Link'}</span>
-                              </a>
+                              {tgHref && (
+                                <a
+                                  href={tgHref}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={() => {
+                                    navigator.clipboard?.writeText(tgMsg);
+                                    void markOrderTelegramSent(o.id);
+                                  }}
+                                  title="Send direct payment link & item summary via Telegram"
+                                  className="soft-btn-secondary inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+                                >
+                                  <Send className="h-3 w-3 text-[#544ee8]" />
+                                  <span>{o.telegramDispatchAt ? 'Resend TG' : 'Telegram Link'}</span>
+                                </a>
+                              )}
                               <StatusLabel tone={o.status === 'Delivered' ? 'emerald' : 'amber'} label={o.status} />
                               <span className="font-bold text-[#1e2547]">
                                 {formatDualPrice(o.total, currentOwnerShop.currency, currentOwnerShop.exchangeRate).primary}

@@ -1,5 +1,6 @@
 import React, {useState} from 'react';
 import {AlertCircle, CheckCircle2, Info, Package, X} from 'lucide-react';
+import {sanitizeSafeImageSrc} from '../../lib/sanitize';
 import {useApp} from '../../stores/AppContext';
 import {useTranslation} from '../../i18n';
 
@@ -10,8 +11,9 @@ export const SafeImage: React.FC<{
   fallbackLabel?: string;
 }> = ({src, alt, className = 'w-full h-full object-cover', fallbackLabel}) => {
   const [failed, setFailed] = useState(false);
+  const safeSrc = sanitizeSafeImageSrc(src);
 
-  if (!src || failed) {
+  if (!safeSrc || failed) {
     return (
       <div className="flex h-full w-full flex-col items-center justify-center bg-[#f4f6ff] text-[#7880a0] p-4 text-center">
         <Package className="h-7 w-7 text-[#9aa2c6] mb-2" />
@@ -24,7 +26,7 @@ export const SafeImage: React.FC<{
 
   return (
     <img
-      src={src}
+      src={safeSrc}
       alt={alt}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}

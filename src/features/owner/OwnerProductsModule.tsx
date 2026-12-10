@@ -2,6 +2,7 @@ import React, {useMemo, useState} from 'react';
 import {Archive, Copy, Download, Edit3, Plus, Search, Upload, WifiOff} from 'lucide-react';
 import {EmptyState, SafeImage} from '../../components/common/UIPrimitives';
 import {useTranslation} from '../../i18n';
+import {readValidatedImageFile} from '../../lib/sanitize';
 import {useApp} from '../../stores/AppContext';
 import type {Product, ProductVariant, Shop} from '../../types';
 
@@ -126,6 +127,11 @@ export const OwnerProductsModule: React.FC<{shop: Shop}> = ({shop}) => {
   const handleImportCsv = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      pushToast('error', 'CSV file must be smaller than 2MB.');
+      e.target.value = '';
+      return;
+    }
     const reader = new FileReader();
     reader.onload = async () => {
       const text = String(reader.result || '');
@@ -570,6 +576,39 @@ const ProductEditorModal: React.FC<{
                 onChange={(e) => setForm({...form, stock: Math.max(0, Number(e.target.value))})}
                 className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm tabular-nums text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
               />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-[#4b5378]">Product Main Image (URL or Upload PNG/JPG/WebP)</label>
+            <div className="mt-1 flex items-center gap-2">
+              <input
+                value={form.mainImage}
+                onChange={(e) => setForm({...form, mainImage: e.target.value})}
+                placeholder="/src/assets/images/..."
+                className="flex-1 rounded-xl bg-[#f4f6ff] px-3 py-2 text-xs text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
+              />
+              <label className="soft-btn-secondary inline-flex cursor-pointer items-center gap-1 rounded-xl px-3 py-2 text-xs font-semibold shrink-0">
+                <Upload className="h-3.5 w-3.5" />
+                Upload Photo
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const res = await readValidatedImageFile(file);
+                    if (!res.ok) {
+                      setError(res.error);
+                    } else {
+                      setForm((prev) => ({...prev, mainImage: res.dataUrl}));
+                      setError(null);
+                    }
+                    e.target.value = '';
+                  }}
+                  className="hidden"
+                />
+              </label>
             </div>
           </div>
 

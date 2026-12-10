@@ -389,3 +389,20 @@ export interface SyncOperation {
   conflictServerSnapshot?: Record<string, unknown>;
   createdAt: string;
 }
+
+export interface SystemSettings {
+  botUsername: string;
+  defaultExchangeRate: number;
+  rateLimitPerMin: number;
+}
+
+export interface OwnerDirectoryEntry {
+  profileId: string;
+  shopId: string;
+  username: string;
+  firstName: string;
+  shopName: BilingualText;
+  shopSlug: string;
+  hasPassword: boolean;
+}
+

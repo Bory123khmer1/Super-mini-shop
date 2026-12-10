@@ -9,16 +9,19 @@ export function computeNextRetryDelay(retryCount: number): number {
   return Math.min(delay, MAX_BACKOFF_MS);
 }
 
+export type SyncCommitResult =
+  | {ok: true}
+  | {ok: false; conflict: true; serverSnapshot?: Record<string, unknown>; errorMessage: string}
+  | {ok: false; conflict?: false; errorMessage: string};
+
 export interface SyncProcessorContext {
   isOnline: boolean;
-  getServerEntityVersion: (entityType: SyncOperation['entityType'], entityId: string) => number | null;
-  getServerEntitySnapshot: (entityType: SyncOperation['entityType'], entityId: string) => Record<string, unknown> | undefined;
-  commitOperationToAuthoritativeState: (op: SyncOperation) => void;
+  commitOperationToServer: (op: SyncOperation) => Promise<SyncCommitResult>;
 }
 
 /**
  * Processes pending/retryable IndexedDB outbox operations with idempotency keys,
- * exponential backoff on failures, and version-based conflict detection.
+ * exponential backoff on transient failures, and server-returned 409 conflict detection.
  */
 export async function runSyncQueue(
   operations: SyncOperation[],
@@ -50,7 +53,6 @@ export async function runSyncQueue(
       continue;
     }
 
-    // Duplicate prevention via idempotency ID
     if (processedIdempotencyKeys.has(op.idempotencyId)) {
       const doneOp: SyncOperation = {...op, status: 'synced'};
       await putSyncOperation(doneOp);
@@ -59,21 +61,33 @@ export async function runSyncQueue(
     }
 
     try {
-      // Simulate server version check for existing records
-      const serverVersion = ctx.getServerEntityVersion(op.entityType, op.entityId);
-      if (serverVersion !== null && op.baseVersion > 0 && serverVersion > op.baseVersion) {
+      const result = await ctx.commitOperationToServer(op);
+      if (!result.ok && result.conflict) {
         const conflictOp: SyncOperation = {
           ...op,
           status: 'conflict',
-          conflictServerSnapshot: ctx.getServerEntitySnapshot(op.entityType, op.entityId),
-          errorMessage: `Server version (${serverVersion}) is newer than local base (${op.baseVersion}). Owner confirmation required.`,
+          conflictServerSnapshot: result.serverSnapshot,
+          errorMessage: result.errorMessage,
         };
         await putSyncOperation(conflictOp);
         nextOps.push(conflictOp);
         continue;
       }
 
-      ctx.commitOperationToAuthoritativeState(op);
+      if (!result.ok) {
+        const nextRetryCount = op.retryCount + 1;
+        const failedOp: SyncOperation = {
+          ...op,
+          status: 'failed',
+          retryCount: nextRetryCount,
+          nextRetryAt: now + computeNextRetryDelay(nextRetryCount),
+          errorMessage: result.errorMessage,
+        };
+        await putSyncOperation(failedOp);
+        nextOps.push(failedOp);
+        continue;
+      }
+
       processedIdempotencyKeys.add(op.idempotencyId);
       anyCommitted = true;
 

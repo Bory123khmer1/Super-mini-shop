@@ -1,4 +1,5 @@
 import type {Order, Shop} from '../types';
+import {sanitizeSafeHref} from './sanitize';
 
 export function buildOrderShareUrl(
   shopSlug: string,
@@ -67,7 +68,11 @@ export function buildCustomerTelegramSendHref(
   paymentUrl: string,
   message: string,
 ): string {
-  const cleanHandle = (customerTelegram || '').trim().replace(/^@/, '').replace(/^https?:\/\/t\.me\//i, '');
+  const cleanHandle = (customerTelegram || '')
+    .trim()
+    .replace(/^@/, '')
+    .replace(/^https?:\/\/t\.me\//i, '')
+    .replace(/[^a-zA-Z0-9_]/g, '');
   if (cleanHandle) {
     return `https://t.me/${encodeURIComponent(cleanHandle)}?text=${encodeURIComponent(message)}`;
   }
@@ -75,16 +80,12 @@ export function buildCustomerTelegramSendHref(
 }
 
 export function buildAdminSendHref(adminLink: string, message: string): string {
-  const raw = adminLink.trim();
-  if (!raw) return '#';
-  const normalized = raw.startsWith('@')
-    ? `https://t.me/${raw.slice(1)}`
-    : raw.startsWith('http://') || raw.startsWith('https://')
-      ? raw
-      : `https://${raw}`;
+  const safeBase = sanitizeSafeHref(normalizeAdminLink(adminLink));
+  if (safeBase === '#') return '#';
 
   try {
-    const url = new URL(normalized);
+    const url = new URL(safeBase);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return '#';
     if (url.hostname.includes('t.me') || url.hostname.includes('telegram.me')) {
       url.searchParams.set('text', message);
       return url.toString();
@@ -95,14 +96,21 @@ export function buildAdminSendHref(adminLink: string, message: string): string {
     }
     return url.toString();
   } catch {
-    return normalized;
+    return '#';
   }
 }
 
 export function normalizeAdminLink(input: string): string {
   const trimmed = input.trim();
   if (!trimmed) return '';
-  if (trimmed.startsWith('@')) return `https://t.me/${trimmed.slice(1)}`;
-  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) return trimmed;
-  return `https://${trimmed}`;
+  if (trimmed.startsWith('@')) {
+    const handle = trimmed.slice(1).replace(/[^a-zA-Z0-9_]/g, '');
+    return handle ? `https://t.me/${handle}` : '';
+  }
+  if (/^https?:\/\//i.test(trimmed)) return sanitizeSafeHref(trimmed) === '#' ? '' : trimmed;
+  if (/^[a-z0-9.-]+\.[a-z]{2,}/i.test(trimmed)) {
+    const candidate = `https://${trimmed}`;
+    return sanitizeSafeHref(candidate) === '#' ? '' : candidate;
+  }
+  return '';
 }

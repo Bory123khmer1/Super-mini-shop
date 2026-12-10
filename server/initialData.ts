@@ -17,13 +17,73 @@ import type {
   Subscription,
   SubscriptionPlan,
   SupportTicket,
-} from '../types';
+  SystemSettings,
+} from '../src/types/index.ts';
 
-/**
- * Clearly isolated local demo seed data for immediate browser testing.
- * Production mode switches to Supabase Edge Functions & PostgreSQL RLS.
- */
-export const DEMO_SHOP_TYPES: ShopTypeConfig[] = [
+export function buildKhqrSvgDataUrl(bankLabel: string, accountName: string, merchantTag: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="360" viewBox="0 0 320 360">
+    <rect width="320" height="360" rx="24" fill="#ffffff"/>
+    <rect width="320" height="62" rx="24" fill="#E1232E"/>
+    <rect y="40" width="320" height="22" fill="#E1232E"/>
+    <text x="160" y="38" text-anchor="middle" fill="#ffffff" font-family="Arial, sans-serif" font-size="22" font-weight="bold">KHQR</text>
+    <text x="28" y="92" fill="#1e2547" font-family="Arial, sans-serif" font-size="14" font-weight="bold">${accountName}</text>
+    <text x="28" y="112" fill="#6b7280" font-family="Arial, sans-serif" font-size="11">${bankLabel}</text>
+    <line x1="24" y1="126" x2="296" y2="126" stroke="#e5e7eb" stroke-dasharray="5 5"/>
+    <rect x="65" y="142" width="190" height="190" rx="12" fill="#ffffff" stroke="#eef0ff" stroke-width="2"/>
+    <g fill="#111827">
+      <rect x="82" y="159" width="44" height="44" rx="6"/>
+      <rect x="90" y="167" width="28" height="28" rx="3" fill="#ffffff"/>
+      <rect x="97" y="174" width="14" height="14" rx="2"/>
+      <rect x="194" y="159" width="44" height="44" rx="6"/>
+      <rect x="202" y="167" width="28" height="28" rx="3" fill="#ffffff"/>
+      <rect x="209" y="174" width="14" height="14" rx="2"/>
+      <rect x="82" y="271" width="44" height="44" rx="6"/>
+      <rect x="90" y="279" width="28" height="28" rx="3" fill="#ffffff"/>
+      <rect x="97" y="286" width="14" height="14" rx="2"/>
+      <rect x="138" y="162" width="10" height="10"/><rect x="154" y="162" width="10" height="10"/><rect x="172" y="162" width="10" height="10"/>
+      <rect x="138" y="178" width="20" height="10"/><rect x="166" y="178" width="16" height="10"/>
+      <rect x="138" y="194" width="10" height="10"/><rect x="154" y="194" width="12" height="10"/><rect x="174" y="194" width="10" height="10"/>
+      <rect x="84" y="216" width="12" height="12"/><rect x="104" y="216" width="18" height="12"/><rect x="136" y="216" width="12" height="12"/>
+      <rect x="184" y="216" width="14" height="12"/><rect x="206" y="216" width="12" height="12"/><rect x="226" y="216" width="12" height="12"/>
+      <rect x="84" y="236" width="18" height="12"/><rect x="112" y="236" width="12" height="12"/><rect x="136" y="236" width="10" height="10"/>
+      <rect x="176" y="236" width="12" height="12"/><rect x="196" y="236" width="20" height="12"/><rect x="224" y="236" width="14" height="12"/>
+      <rect x="138" y="256" width="12" height="12"/><rect x="158" y="256" width="12" height="12"/><rect x="178" y="256" width="18" height="12"/><rect x="206" y="256" width="16" height="12"/>
+      <rect x="138" y="276" width="12" height="12"/><rect x="160" y="276" width="22" height="12"/><rect x="192" y="276" width="12" height="12"/><rect x="214" y="276" width="22" height="12"/>
+      <rect x="138" y="298" width="20" height="12"/><rect x="166" y="298" width="14" height="12"/><rect x="190" y="298" width="16" height="12"/><rect x="218" y="298" width="18" height="12"/>
+    </g>
+    <circle cx="160" cy="237" r="17" fill="#544ee8"/>
+    <text x="160" y="242" text-anchor="middle" fill="#ffffff" font-family="Arial, sans-serif" font-size="11" font-weight="bold">${merchantTag}</text>
+  </svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+
+function buildStarterReceiptSvg(orderNum: string, bankName: string, amountText: string, senderName: string, refCode: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="440" viewBox="0 0 320 440">
+    <rect width="320" height="440" rx="20" fill="#ffffff"/>
+    <rect width="320" height="84" rx="20" fill="#544ee8"/>
+    <rect y="60" width="320" height="24" fill="#544ee8"/>
+    <circle cx="160" cy="34" r="16" fill="#22c55e"/>
+    <path d="M153 34 l5 5 l10 -10" stroke="#ffffff" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="160" y="68" text-anchor="middle" fill="#ffffff" font-family="Arial, sans-serif" font-size="13" font-weight="bold">TRANSFER SUCCESSFUL</text>
+    <text x="160" y="122" text-anchor="middle" fill="#1e2547" font-family="Arial, sans-serif" font-size="28" font-weight="bold">${amountText}</text>
+    <text x="160" y="142" text-anchor="middle" fill="#6b7280" font-family="Arial, sans-serif" font-size="11">${bankName} · KHQR</text>
+    <line x1="24" y1="164" x2="296" y2="164" stroke="#e5e7eb" stroke-dasharray="5 5"/>
+    <text x="28" y="194" fill="#6b7280" font-family="Arial, sans-serif" font-size="11">From</text>
+    <text x="292" y="194" text-anchor="end" fill="#1e2547" font-family="Arial, sans-serif" font-size="12" font-weight="bold">${senderName}</text>
+    <text x="28" y="224" fill="#6b7280" font-family="Arial, sans-serif" font-size="11">To Merchant</text>
+    <text x="292" y="224" text-anchor="end" fill="#1e2547" font-family="Arial, sans-serif" font-size="12" font-weight="bold">SOK BORY (KHQR)</text>
+    <text x="28" y="254" fill="#6b7280" font-family="Arial, sans-serif" font-size="11">Reference</text>
+    <text x="292" y="254" text-anchor="end" fill="#544ee8" font-family="monospace" font-size="12" font-weight="bold">${refCode}</text>
+    <text x="28" y="284" fill="#6b7280" font-family="Arial, sans-serif" font-size="11">Order Note</text>
+    <text x="292" y="284" text-anchor="end" fill="#1e2547" font-family="monospace" font-size="12">${orderNum}</text>
+    <rect x="24" y="318" width="272" height="86" rx="12" fill="#f4f6ff"/>
+    <text x="160" y="352" text-anchor="middle" fill="#4b5378" font-family="Arial, sans-serif" font-size="11" font-weight="bold">Bakong KHQR Instant Clearing</text>
+    <text x="160" y="374" text-anchor="middle" fill="#7880a0" font-family="monospace" font-size="10">TRX-${refCode}-VERIFIED</text>
+  </svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+
+export const INITIAL_SHOP_TYPES: ShopTypeConfig[] = [
   {
     id: 'st-coffee',
     slug: 'coffee',
@@ -174,7 +234,7 @@ export const DEMO_SHOP_TYPES: ShopTypeConfig[] = [
   },
 ];
 
-export const DEMO_PROFILES: Profile[] = [
+export const INITIAL_PROFILES: Profile[] = [
   {
     id: 'prof-owner-1',
     telegramUserId: '884120319',
@@ -217,7 +277,7 @@ export const DEMO_PROFILES: Profile[] = [
   },
 ];
 
-export const DEMO_PLANS: SubscriptionPlan[] = [
+export const INITIAL_PLANS: SubscriptionPlan[] = [
   {
     id: 'plan-free',
     code: 'free',
@@ -253,44 +313,7 @@ export const DEMO_PLANS: SubscriptionPlan[] = [
   },
 ];
 
-function makeDemoKhqrImage(bankLabel: string, accountName: string, merchantTag: string): string {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="360" viewBox="0 0 320 360">
-    <rect width="320" height="360" rx="24" fill="#ffffff"/>
-    <rect width="320" height="62" rx="24" fill="#E1232E"/>
-    <rect y="40" width="320" height="22" fill="#E1232E"/>
-    <text x="160" y="38" text-anchor="middle" fill="#ffffff" font-family="Arial, sans-serif" font-size="22" font-weight="bold">KHQR</text>
-    <text x="28" y="92" fill="#1e2547" font-family="Arial, sans-serif" font-size="14" font-weight="bold">${accountName}</text>
-    <text x="28" y="112" fill="#6b7280" font-family="Arial, sans-serif" font-size="11">${bankLabel}</text>
-    <line x1="24" y1="126" x2="296" y2="126" stroke="#e5e7eb" stroke-dasharray="5 5"/>
-    <rect x="65" y="142" width="190" height="190" rx="12" fill="#ffffff" stroke="#eef0ff" stroke-width="2"/>
-    <g fill="#111827">
-      <rect x="82" y="159" width="44" height="44" rx="6"/>
-      <rect x="90" y="167" width="28" height="28" rx="3" fill="#ffffff"/>
-      <rect x="97" y="174" width="14" height="14" rx="2"/>
-      <rect x="194" y="159" width="44" height="44" rx="6"/>
-      <rect x="202" y="167" width="28" height="28" rx="3" fill="#ffffff"/>
-      <rect x="209" y="174" width="14" height="14" rx="2"/>
-      <rect x="82" y="271" width="44" height="44" rx="6"/>
-      <rect x="90" y="279" width="28" height="28" rx="3" fill="#ffffff"/>
-      <rect x="97" y="286" width="14" height="14" rx="2"/>
-      <rect x="138" y="162" width="10" height="10"/><rect x="154" y="162" width="10" height="10"/><rect x="172" y="162" width="10" height="10"/>
-      <rect x="138" y="178" width="20" height="10"/><rect x="166" y="178" width="16" height="10"/>
-      <rect x="138" y="194" width="10" height="10"/><rect x="154" y="194" width="12" height="10"/><rect x="174" y="194" width="10" height="10"/>
-      <rect x="84" y="216" width="12" height="12"/><rect x="104" y="216" width="18" height="12"/><rect x="136" y="216" width="12" height="12"/>
-      <rect x="184" y="216" width="14" height="12"/><rect x="206" y="216" width="12" height="12"/><rect x="226" y="216" width="12" height="12"/>
-      <rect x="84" y="236" width="18" height="12"/><rect x="112" y="236" width="12" height="12"/><rect x="136" y="236" width="10" height="10"/>
-      <rect x="176" y="236" width="12" height="12"/><rect x="196" y="236" width="20" height="12"/><rect x="224" y="236" width="14" height="12"/>
-      <rect x="138" y="256" width="12" height="12"/><rect x="158" y="256" width="12" height="12"/><rect x="178" y="256" width="18" height="12"/><rect x="206" y="256" width="16" height="12"/>
-      <rect x="138" y="276" width="12" height="12"/><rect x="160" y="276" width="22" height="12"/><rect x="192" y="276" width="12" height="12"/><rect x="214" y="276" width="22" height="12"/>
-      <rect x="138" y="298" width="20" height="12"/><rect x="166" y="298" width="14" height="12"/><rect x="190" y="298" width="16" height="12"/><rect x="218" y="298" width="18" height="12"/>
-    </g>
-    <circle cx="160" cy="237" r="17" fill="#544ee8"/>
-    <text x="160" y="242" text-anchor="middle" fill="#ffffff" font-family="Arial, sans-serif" font-size="11" font-weight="bold">${merchantTag}</text>
-  </svg>`;
-  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
-}
-
-export const DEMO_SHOPS: Shop[] = [
+export const INITIAL_SHOPS: Shop[] = [
   {
     id: 'shop-bory',
     ownerId: 'prof-owner-1',
@@ -313,7 +336,7 @@ export const DEMO_SHOPS: Shop[] = [
     paymentQrAccountName: 'SOK BORY',
     paymentQrBankName: 'ABA Bank / Bakong KHQR',
     paymentQrPayload: 'KHQR:00020101021130380012kh.com.ababank01090008892345204581453038405802KH5909BORY CAFE6010PHNOM PENH',
-    paymentQrImageUrl: makeDemoKhqrImage('ABA Bank / Bakong KHQR', 'SOK BORY', 'BC'),
+    paymentQrImageUrl: buildKhqrSvgDataUrl('ABA Bank / Bakong KHQR', 'SOK BORY', 'BC'),
     adminOrderLink: 'https://t.me/bory_coffee_kh',
     autoSendTelegramOrderSummary: true,
     codEnabled: true,
@@ -344,7 +367,7 @@ export const DEMO_SHOPS: Shop[] = [
     paymentQrAccountName: 'CHAN SOPHEA',
     paymentQrBankName: 'ACLEDA / KHQR',
     paymentQrPayload: 'KHQR:00020101021130380012kh.com.acleda01090005521905204569153038405802KH5911KRAMA LINEN6010PHNOM PENH',
-    paymentQrImageUrl: makeDemoKhqrImage('ACLEDA / KHQR', 'CHAN SOPHEA', 'KL'),
+    paymentQrImageUrl: buildKhqrSvgDataUrl('ACLEDA / KHQR', 'CHAN SOPHEA', 'KL'),
     adminOrderLink: 'https://t.me/kramalinen',
     autoSendTelegramOrderSummary: true,
     codEnabled: true,
@@ -375,7 +398,7 @@ export const DEMO_SHOPS: Shop[] = [
     paymentQrAccountName: 'KEO DARA',
     paymentQrBankName: 'Wing Bank KHQR',
     paymentQrPayload: 'KHQR:00020101021130380012kh.com.wing01090004103385204597753031165802KH5910PHNOM GLOW6010PHNOM PENH',
-    paymentQrImageUrl: makeDemoKhqrImage('Wing Bank KHQR', 'KEO DARA', 'PG'),
+    paymentQrImageUrl: buildKhqrSvgDataUrl('Wing Bank KHQR', 'KEO DARA', 'PG'),
     adminOrderLink: 'https://t.me/phnomglow',
     autoSendTelegramOrderSummary: true,
     codEnabled: true,
@@ -386,7 +409,7 @@ export const DEMO_SHOPS: Shop[] = [
   },
 ];
 
-export const DEMO_CATEGORIES: Category[] = [
+export const INITIAL_CATEGORIES: Category[] = [
   {id: 'cat-espresso', shopId: 'shop-bory', name: {km: 'កាហ្វេអេស្ព្រេសូ', en: 'Espresso Bar'}, sortOrder: 1, active: true},
   {id: 'cat-matcha', shopId: 'shop-bory', name: {km: 'តែម៉ាត់ឆា និងតែទឹកដោះគោ', en: 'Matcha & Tea'}, sortOrder: 2, active: true},
   {id: 'cat-beans', shopId: 'shop-bory', name: {km: 'គ្រាប់កាហ្វេដុត', en: 'Roasted Beans'}, sortOrder: 3, active: true},
@@ -394,7 +417,7 @@ export const DEMO_CATEGORIES: Category[] = [
   {id: 'cat-serums', shopId: 'shop-glow', name: {km: 'សេរ៉ូមថែស្បែក', en: 'Botanical Serums'}, sortOrder: 1, active: true},
 ];
 
-export const DEMO_PRODUCTS: Product[] = [
+export const INITIAL_PRODUCTS: Product[] = [
   {
     id: 'prod-palm-latte',
     shopId: 'shop-bory',
@@ -530,7 +553,7 @@ export const DEMO_PRODUCTS: Product[] = [
   },
 ];
 
-export const DEMO_SHIPPING_METHODS: ShippingMethod[] = [
+export const INITIAL_SHIPPING_METHODS: ShippingMethod[] = [
   {
     id: 'ship-pickup',
     shopId: 'shop-bory',
@@ -578,14 +601,14 @@ export const DEMO_SHIPPING_METHODS: ShippingMethod[] = [
   },
 ];
 
-export const DEMO_DELIVERY_ZONES: DeliveryZone[] = [
+export const INITIAL_DELIVERY_ZONES: DeliveryZone[] = [
   {id: 'dz-bkk', shopId: 'shop-bory', province: 'Phnom Penh', district: 'Chamkar Mon / BKK', fee: 1.0, estimatedTime: '30–45 mins', active: true},
   {id: 'dz-tk', shopId: 'shop-bory', province: 'Phnom Penh', district: 'Toul Kork', fee: 1.5, estimatedTime: '45–60 mins', active: true},
   {id: 'dz-sr', shopId: 'shop-bory', province: 'Siem Reap', district: 'Krong Siem Reap', fee: 2.5, estimatedTime: '1–2 days', active: true},
   {id: 'dz-bb', shopId: 'shop-bory', province: 'Battambang', district: 'Krong Battambang', fee: 2.5, estimatedTime: '1–2 days', active: true},
 ];
 
-export const DEMO_COUPONS: Coupon[] = [
+export const INITIAL_COUPONS: Coupon[] = [
   {
     id: 'cp-bory10',
     shopId: 'shop-bory',
@@ -612,7 +635,7 @@ export const DEMO_COUPONS: Coupon[] = [
   },
 ];
 
-export const DEMO_BANNERS: Banner[] = [
+export const INITIAL_BANNERS: Banner[] = [
   {
     id: 'ban-bory-1',
     shopId: 'shop-bory',
@@ -625,7 +648,7 @@ export const DEMO_BANNERS: Banner[] = [
   },
 ];
 
-export const DEMO_CUSTOMERS: Customer[] = [
+export const INITIAL_CUSTOMERS: Customer[] = [
   {
     id: 'cust-1',
     shopId: 'shop-bory',
@@ -652,33 +675,7 @@ export const DEMO_CUSTOMERS: Customer[] = [
   },
 ];
 
-function makeDemoReceiptImage(orderNum: string, bankName: string, amountText: string, senderName: string, refCode: string): string {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="440" viewBox="0 0 320 440">
-    <rect width="320" height="440" rx="20" fill="#ffffff"/>
-    <rect width="320" height="84" rx="20" fill="#544ee8"/>
-    <rect y="60" width="320" height="24" fill="#544ee8"/>
-    <circle cx="160" cy="34" r="16" fill="#22c55e"/>
-    <path d="M153 34 l5 5 l10 -10" stroke="#ffffff" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-    <text x="160" y="68" text-anchor="middle" fill="#ffffff" font-family="Arial, sans-serif" font-size="13" font-weight="bold">TRANSFER SUCCESSFUL</text>
-    <text x="160" y="122" text-anchor="middle" fill="#1e2547" font-family="Arial, sans-serif" font-size="28" font-weight="bold">${amountText}</text>
-    <text x="160" y="142" text-anchor="middle" fill="#6b7280" font-family="Arial, sans-serif" font-size="11">${bankName} · KHQR</text>
-    <line x1="24" y1="164" x2="296" y2="164" stroke="#e5e7eb" stroke-dasharray="5 5"/>
-    <text x="28" y="194" fill="#6b7280" font-family="Arial, sans-serif" font-size="11">From</text>
-    <text x="292" y="194" text-anchor="end" fill="#1e2547" font-family="Arial, sans-serif" font-size="12" font-weight="bold">${senderName}</text>
-    <text x="28" y="224" fill="#6b7280" font-family="Arial, sans-serif" font-size="11">To Merchant</text>
-    <text x="292" y="224" text-anchor="end" fill="#1e2547" font-family="Arial, sans-serif" font-size="12" font-weight="bold">SOK BORY (KHQR)</text>
-    <text x="28" y="254" fill="#6b7280" font-family="Arial, sans-serif" font-size="11">Reference</text>
-    <text x="292" y="254" text-anchor="end" fill="#544ee8" font-family="monospace" font-size="12" font-weight="bold">${refCode}</text>
-    <text x="28" y="284" fill="#6b7280" font-family="Arial, sans-serif" font-size="11">Order Note</text>
-    <text x="292" y="284" text-anchor="end" fill="#1e2547" font-family="monospace" font-size="12">${orderNum}</text>
-    <rect x="24" y="318" width="272" height="86" rx="12" fill="#f4f6ff"/>
-    <text x="160" y="352" text-anchor="middle" fill="#4b5378" font-family="Arial, sans-serif" font-size="11" font-weight="bold">Bakong KHQR Instant Clearing</text>
-    <text x="160" y="374" text-anchor="middle" fill="#7880a0" font-family="monospace" font-size="10">TRX-${refCode}-VERIFIED</text>
-  </svg>`;
-  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
-}
-
-export const DEMO_ORDERS: Order[] = [
+export const INITIAL_ORDERS: Order[] = [
   {
     id: 'ord-1001',
     shopId: 'shop-bory',
@@ -700,7 +697,7 @@ export const DEMO_ORDERS: Order[] = [
     status: 'Processing',
     paymentMethod: 'qr',
     paymentStatus: 'Paid',
-    receiptImageData: makeDemoReceiptImage('BC-2026-1042', 'ABA Bank', '$16.90', 'SOKHA MEAS', 'ABA-994120'),
+    receiptImageData: buildStarterReceiptSvg('BC-2026-1042', 'ABA Bank', '$16.90', 'SOKHA MEAS', 'ABA-994120'),
     receiptUploadedAt: '2026-12-08T14:21:00Z',
     verifiedBy: 'Bory Sok',
     verifiedAt: '2026-12-08T14:25:00Z',
@@ -759,7 +756,7 @@ export const DEMO_ORDERS: Order[] = [
     status: 'Pending',
     paymentMethod: 'qr',
     paymentStatus: 'Pending Verification',
-    receiptImageData: makeDemoReceiptImage('BC-2026-1043', 'ABA Bank', '$8.50', 'RITHY PHAN', 'KHQR-773812'),
+    receiptImageData: buildStarterReceiptSvg('BC-2026-1043', 'ABA Bank', '$8.50', 'RITHY PHAN', 'KHQR-773812'),
     receiptUploadedAt: '2026-12-09T09:11:00Z',
     idempotencyKey: 'idem-1002',
     items: [
@@ -796,7 +793,7 @@ export const DEMO_ORDERS: Order[] = [
   },
 ];
 
-export const DEMO_STOCK_MOVEMENTS: StockMovement[] = [
+export const INITIAL_STOCK_MOVEMENTS: StockMovement[] = [
   {
     id: 'sm-1',
     shopId: 'shop-bory',
@@ -825,13 +822,13 @@ export const DEMO_STOCK_MOVEMENTS: StockMovement[] = [
   },
 ];
 
-export const DEMO_SUBSCRIPTIONS: Subscription[] = [
+export const INITIAL_SUBSCRIPTIONS: Subscription[] = [
   {id: 'sub-bory', shopId: 'shop-bory', planId: 'plan-pro', status: 'active', startsAt: '2026-12-01T00:00:00Z', endsAt: '2027-01-01T00:00:00Z'},
   {id: 'sub-krama', shopId: 'shop-krama', planId: 'plan-business', status: 'active', startsAt: '2026-12-01T00:00:00Z', endsAt: '2027-01-01T00:00:00Z'},
   {id: 'sub-glow', shopId: 'shop-glow', planId: 'plan-free', status: 'active', startsAt: '2026-10-21T00:00:00Z', endsAt: '2027-10-21T00:00:00Z'},
 ];
 
-export const DEMO_PLATFORM_PAYMENTS: PlatformPayment[] = [
+export const INITIAL_PLATFORM_PAYMENTS: PlatformPayment[] = [
   {
     id: 'pp-1',
     shopId: 'shop-bory',
@@ -852,12 +849,12 @@ export const DEMO_PLATFORM_PAYMENTS: PlatformPayment[] = [
     planName: 'Pro Merchant ($5/mo)',
     amount: 5,
     status: 'Pending Verification',
-    receiptPreview: 'PLATFORM_RECEIPT_DEMO',
+    receiptPreview: buildStarterReceiptSvg('SUB-PG-2026', 'Wing Bank', '$5.00', 'KEO DARA', 'WING-881209'),
     submittedAt: '2026-12-09T11:30:00Z',
   },
 ];
 
-export const DEMO_NOTIFICATIONS: NotificationItem[] = [
+export const INITIAL_NOTIFICATIONS: NotificationItem[] = [
   {
     id: 'notif-1',
     shopId: 'shop-bory',
@@ -882,7 +879,7 @@ export const DEMO_NOTIFICATIONS: NotificationItem[] = [
   },
 ];
 
-export const DEMO_TICKETS: SupportTicket[] = [
+export const INITIAL_TICKETS: SupportTicket[] = [
   {
     id: 'tkt-1',
     shopId: 'shop-bory',
@@ -895,7 +892,7 @@ export const DEMO_TICKETS: SupportTicket[] = [
   },
 ];
 
-export const DEMO_ADMIN_LOGS: AdminLog[] = [
+export const INITIAL_ADMIN_LOGS: AdminLog[] = [
   {
     id: 'log-1',
     actorName: 'Vannak Admin',
@@ -903,6 +900,14 @@ export const DEMO_ADMIN_LOGS: AdminLog[] = [
     targetType: 'platform_payment',
     targetId: 'pp-1',
     details: 'Approved $5.00 Pro subscription renewal for Bory Coffee & Roastery',
+    severity: 'info',
+    source: 'server',
     createdAt: '2026-12-01T09:12:00Z',
   },
 ];
+
+export const INITIAL_SYSTEM_SETTINGS: SystemSettings = {
+  botUsername: '@SuperMiniShopBot',
+  defaultExchangeRate: 4100,
+  rateLimitPerMin: 20,
+};

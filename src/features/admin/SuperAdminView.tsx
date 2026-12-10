@@ -32,6 +32,7 @@ import {
 } from '../../components/common/SoftUIWidgets';
 import {LanguageToggle, StatusLabel} from '../../components/common/UIPrimitives';
 import {useTranslation} from '../../i18n';
+import {sanitizeSafeImageSrc} from '../../lib/sanitize';
 import {useApp} from '../../stores/AppContext';
 import type {AdminLog, Currency, Shop, ShopTypeSlug} from '../../types';
 
@@ -63,10 +64,13 @@ export const SuperAdminView: React.FC = () => {
     platformPayments,
     tickets,
     adminLogs,
+    systemSettings,
     toggleShopStatusAdmin,
     updateShopAdmin,
+    savePlanAdmin,
     reviewPlatformPayment,
     resolveTicketAdmin,
+    saveSystemSettingsAdmin,
     adminVerified,
     adminSessionExpiresAt,
     adminBootstrapStatus,
@@ -80,9 +84,11 @@ export const SuperAdminView: React.FC = () => {
 
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [ticketReply, setTicketReply] = useState<Record<string, string>>({});
-  const [botUsername, setBotUsername] = useState('@SuperMiniShopBot');
-  const [defaultRate, setDefaultRate] = useState(4100);
-  const [rateLimitPerMin, setRateLimitPerMin] = useState(20);
+  const [botUsername, setBotUsername] = useState(systemSettings.botUsername);
+  const [defaultRate, setDefaultRate] = useState(systemSettings.defaultExchangeRate);
+  const [rateLimitPerMin, setRateLimitPerMin] = useState(systemSettings.rateLimitPerMin);
+  const [savingAction, setSavingAction] = useState<string | null>(null);
+  const [previewReceiptUrl, setPreviewReceiptUrl] = useState<string | null>(null);
   const [editingShop, setEditingShop] = useState<Shop | null>(null);
   const [editForm, setEditForm] = useState({
     nameKm: '',
@@ -111,6 +117,12 @@ export const SuperAdminView: React.FC = () => {
   // Audit log filter state
   const [auditSeverityFilter, setAuditSeverityFilter] = useState<'all' | 'info' | 'warning' | 'critical'>('all');
   const [auditSearch, setAuditSearch] = useState('');
+
+  useEffect(() => {
+    setBotUsername(systemSettings.botUsername);
+    setDefaultRate(systemSettings.defaultExchangeRate);
+    setRateLimitPerMin(systemSettings.rateLimitPerMin);
+  }, [systemSettings]);
 
   useEffect(() => {
     let active = true;
@@ -664,7 +676,7 @@ export const SuperAdminView: React.FC = () => {
                           <button
                             type="button"
                             onClick={() =>
-                              toggleShopStatusAdmin(s.id, s.status === 'active' ? 'suspended' : 'active')
+                              void toggleShopStatusAdmin(s.id, s.status === 'active' ? 'suspended' : 'active')
                             }
                             className="soft-btn-secondary rounded-full px-3.5 py-1.5 font-semibold"
                           >
@@ -726,19 +738,21 @@ export const SuperAdminView: React.FC = () => {
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
-                      void recordAdminAudit({
-                        action: 'UPDATE_SUBSCRIPTION_PLAN',
-                        targetType: 'subscription_plan',
-                        targetId: pl.id,
-                        details: `Updated plan "${pl.name.en}" ($${pl.priceMonthly}/mo, ${pl.productLimit} products)`,
-                        severity: 'critical',
+                    disabled={savingAction === pl.id}
+                    onClick={async () => {
+                      setSavingAction(pl.id);
+                      const res = await savePlanAdmin(pl.id, {
+                        priceMonthly: Number(pl.priceMonthly),
+                        productLimit: Number(pl.productLimit),
                       });
-                      pushToast('success', `Saved configurable plan "${pl.name.en}".`);
+                      setSavingAction(null);
+                      if (!res.ok) {
+                        pushToast('error', res.error || 'Could not save plan.');
+                      }
                     }}
-                    className="soft-btn-primary w-full rounded-full py-2.5 text-xs font-semibold"
+                    className="soft-btn-primary w-full rounded-full py-2.5 text-xs font-semibold disabled:opacity-50"
                   >
-                    Save Plan Config
+                    {savingAction === pl.id ? 'Saving...' : 'Save Plan Config'}
                   </button>
                 </div>
               ))}
@@ -778,41 +792,62 @@ export const SuperAdminView: React.FC = () => {
           {activeTab === 'platformPayments' && (
             <div className="space-y-4">
               <h2 className="text-lg font-bold text-[#1e2547]">Platform Subscription Payment Receipts</h2>
-              {platformPayments.map((pp) => (
-                <div key={pp.id} className="soft-card flex flex-wrap items-center justify-between gap-4 p-4 text-xs">
-                  <div>
-                    <div className="text-sm font-bold text-[#1e2547]">{pp.shopName}</div>
-                    <div className="text-[#7880a0]">
-                      {pp.planName} · Submitted {formatDate(pp.submittedAt)}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <span className="font-bold tabular-nums text-sm text-[#1e2547]">${pp.amount.toFixed(2)}</span>
-                    <StatusLabel
-                      tone={pp.status === 'Paid' ? 'emerald' : pp.status === 'Rejected' ? 'red' : 'amber'}
-                      label={pp.status}
-                    />
-                    {pp.status === 'Pending Verification' && (
-                      <div className="flex gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => reviewPlatformPayment(pp.id, 'Paid')}
-                          className="soft-btn-primary inline-flex items-center gap-1 rounded-full px-3 py-1.5 font-semibold"
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" /> Approve
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => reviewPlatformPayment(pp.id, 'Rejected')}
-                          className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-3 py-1.5 font-semibold text-rose-700 hover:bg-rose-100"
-                        >
-                          <XCircle className="h-3.5 w-3.5" /> Reject
-                        </button>
-                      </div>
-                    )}
-                  </div>
+              {platformPayments.length === 0 ? (
+                <div className="soft-card p-6 text-center text-xs text-[#7880a0]">
+                  No platform subscription payments submitted yet.
                 </div>
-              ))}
+              ) : (
+                platformPayments.map((pp) => {
+                  const safeReceipt = sanitizeSafeImageSrc(pp.receiptPreview);
+                  return (
+                    <div key={pp.id} className="soft-card flex flex-wrap items-center justify-between gap-4 p-4 text-xs">
+                      <div className="flex items-center gap-3 min-w-0">
+                        {safeReceipt && (
+                          <button
+                            type="button"
+                            onClick={() => setPreviewReceiptUrl(safeReceipt)}
+                            className="h-14 w-14 shrink-0 overflow-hidden rounded-xl bg-[#f4f6ff] ring-1 ring-[#dfe3fb] hover:ring-[#544ee8]"
+                            title="Preview uploaded receipt"
+                          >
+                            <img src={safeReceipt} alt={`Receipt ${pp.shopName}`} className="h-full w-full object-cover" />
+                          </button>
+                        )}
+                        <div className="min-w-0">
+                          <div className="text-sm font-bold text-[#1e2547] truncate">{pp.shopName}</div>
+                          <div className="text-[#7880a0]">
+                            {pp.planName} · Submitted {formatDate(pp.submittedAt)}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span className="font-bold tabular-nums text-sm text-[#1e2547]">${pp.amount.toFixed(2)}</span>
+                        <StatusLabel
+                          tone={pp.status === 'Paid' ? 'emerald' : pp.status === 'Rejected' ? 'red' : 'amber'}
+                          label={pp.status}
+                        />
+                        {pp.status === 'Pending Verification' && (
+                          <div className="flex gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void reviewPlatformPayment(pp.id, 'Paid')}
+                              className="soft-btn-primary inline-flex items-center gap-1 rounded-full px-3 py-1.5 font-semibold"
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5" /> Approve
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void reviewPlatformPayment(pp.id, 'Rejected')}
+                              className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-3 py-1.5 font-semibold text-rose-700 hover:bg-rose-100"
+                            >
+                              <XCircle className="h-3.5 w-3.5" /> Reject
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
             </div>
           )}
 
@@ -828,19 +863,20 @@ export const SuperAdminView: React.FC = () => {
               </p>
               <button
                 type="button"
-                onClick={() => {
-                  void recordAdminAudit({
-                    action: 'UPDATE_TELEGRAM_BOT_CONFIG',
-                    targetType: 'telegram_bot',
-                    targetId: 'global',
-                    details: `Updated public Telegram bot handle to ${botUsername.trim() || '@SuperMiniShopBot'}`,
-                    severity: 'warning',
+                disabled={savingAction === 'telegram'}
+                onClick={async () => {
+                  setSavingAction('telegram');
+                  const res = await saveSystemSettingsAdmin({
+                    botUsername: botUsername.trim() || '@SuperMiniShopBot',
                   });
-                  pushToast('success', 'Telegram public bot handle updated.');
+                  setSavingAction(null);
+                  if (!res.ok) {
+                    pushToast('error', res.error || 'Could not update Telegram settings.');
+                  }
                 }}
-                className="soft-btn-primary rounded-full px-5 py-2.5 text-xs font-semibold"
+                className="soft-btn-primary rounded-full px-5 py-2.5 text-xs font-semibold disabled:opacity-50"
               >
-                Save Telegram Config
+                {savingAction === 'telegram' ? 'Saving...' : 'Save Telegram Config'}
               </button>
             </div>
           )}
@@ -890,7 +926,7 @@ export const SuperAdminView: React.FC = () => {
                       />
                       <button
                         type="button"
-                        onClick={() => resolveTicketAdmin(tkt.id, ticketReply[tkt.id] || 'Resolved by support.')}
+                        onClick={() => void resolveTicketAdmin(tkt.id, ticketReply[tkt.id] || 'Resolved by support.')}
                         className="soft-btn-primary rounded-full px-4 py-1.5 font-semibold"
                       >
                         Resolve
@@ -917,19 +953,21 @@ export const SuperAdminView: React.FC = () => {
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  void recordAdminAudit({
-                    action: 'UPDATE_SYSTEM_SETTINGS',
-                    targetType: 'system_settings',
-                    targetId: 'global',
-                    details: `Updated default exchange rate (${defaultRate} KHR/USD) and order tracking limit (${rateLimitPerMin} req/min)`,
-                    severity: 'critical',
+                disabled={savingAction === 'settings'}
+                onClick={async () => {
+                  setSavingAction('settings');
+                  const res = await saveSystemSettingsAdmin({
+                    defaultExchangeRate: Number(defaultRate) || 4100,
+                    rateLimitPerMin: Number(rateLimitPerMin) || 20,
                   });
-                  pushToast('success', 'Global system settings updated.');
+                  setSavingAction(null);
+                  if (!res.ok) {
+                    pushToast('error', res.error || 'Could not update system settings.');
+                  }
                 }}
-                className="soft-btn-primary rounded-full px-5 py-2.5 text-xs font-semibold"
+                className="soft-btn-primary rounded-full px-5 py-2.5 text-xs font-semibold disabled:opacity-50"
               >
-                Save System Settings
+                {savingAction === 'settings' ? 'Saving...' : 'Save System Settings'}
               </button>
             </div>
           )}
@@ -1014,9 +1052,10 @@ export const SuperAdminView: React.FC = () => {
       {editingShop && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1e2547]/45 backdrop-blur-xs p-4">
           <form
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
-              const res = updateShopAdmin(editingShop.id, {
+              setSavingAction('editShop');
+              const res = await updateShopAdmin(editingShop.id, {
                 name: {km: editForm.nameKm.trim(), en: editForm.nameEn.trim()},
                 description: {km: editForm.descKm.trim(), en: editForm.descEn.trim()},
                 slug: editForm.slug,
@@ -1028,6 +1067,7 @@ export const SuperAdminView: React.FC = () => {
                 adminOrderLink: editForm.adminOrderLink.trim() || undefined,
                 address: editForm.address.trim(),
               });
+              setSavingAction(null);
               if (!res.ok) {
                 pushToast('error', res.error || 'Could not update shop.');
                 return;
@@ -1179,11 +1219,31 @@ export const SuperAdminView: React.FC = () => {
               >
                 Cancel
               </button>
-              <button type="submit" className="soft-btn-primary rounded-full px-5 py-2 font-bold">
-                Save Shop Changes
+              <button
+                type="submit"
+                disabled={savingAction === 'editShop'}
+                className="soft-btn-primary rounded-full px-5 py-2 font-bold disabled:opacity-50"
+              >
+                {savingAction === 'editShop' ? 'Saving...' : 'Save Shop Changes'}
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {previewReceiptUrl && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1e2547]/55 backdrop-blur-xs p-4">
+          <div className="soft-card w-full max-w-md p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-bold text-[#1e2547]">Subscription Payment Receipt</span>
+              <button type="button" onClick={() => setPreviewReceiptUrl(null)} className="soft-icon-tile p-1.5">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="rounded-2xl bg-[#f4f6ff] p-3 flex justify-center">
+              <img src={previewReceiptUrl} alt="Subscription payment receipt" className="max-h-96 rounded-xl object-contain bg-white" />
+            </div>
+          </div>
         </div>
       )}
     </div>

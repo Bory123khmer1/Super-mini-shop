@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Copy,
   ExternalLink,
+  KeyRound,
   QrCode,
   Settings,
   ShieldAlert,
@@ -41,22 +42,29 @@ export const TelegramWizardView: React.FC = () => {
     shops,
     currentProfile,
     currentOwnerShop,
-    registerTelegramUser,
+    ownerVerified,
+    ownerRecoveryCode,
+    clearOwnerRecoveryCode,
+    authenticateTelegramWebApp,
     autoContinueWithTelegram,
     createShopFromWizard,
+    logoutShopOwner,
     pushToast,
   } = useApp();
 
   // Telegram Bot / Mini App state
   const [tgVerified, setTgVerified] = useState(
-    () => Boolean(currentOwnerShop && currentProfile.id !== 'prof-owner-1'),
+    () => Boolean(ownerVerified && currentOwnerShop),
   );
+  const [wizardModeUnlocked, setWizardModeUnlocked] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [showCustomTgForm, setShowCustomTgForm] = useState(false);
   const [tgFirstName, setTgFirstName] = useState('Sokhom');
   const [tgLastName, setTgLastName] = useState('Chea');
   const [tgUsername, setTgUsername] = useState('sokhom_market');
   const [tgIdInput, setTgIdInput] = useState(() => String(Math.floor(500000000 + Math.random() * 99999999)));
   const [tgPhone, setTgPhone] = useState('015 772 819');
+  const [tgPasscode, setTgPasscode] = useState('');
 
   // 10-Step Shop Wizard State (optional fallback if user picks custom setup)
   const [step, setStep] = useState(1);
@@ -75,28 +83,43 @@ export const TelegramWizardView: React.FC = () => {
   const [adminOrderLink, setAdminOrderLink] = useState('https://t.me/sokhom_market');
   const [address, setAddress] = useState('Street 19, Daun Penh, Phnom Penh');
   const [slug, setSlug] = useState('sokhom-corner');
+  const [wizardPasscode, setWizardPasscode] = useState('');
+  const [wizardPasscodeConfirm, setWizardPasscodeConfirm] = useState('');
   const [createdShop, setCreatedShop] = useState<Shop | null>(
-    () => (currentOwnerShop && currentProfile.id !== 'prof-owner-1' ? currentOwnerShop : null),
+    () => (ownerVerified && currentOwnerShop ? currentOwnerShop : null),
   );
   const [wizardError, setWizardError] = useState<string | null>(null);
 
   const autoBootRanRef = useRef(false);
 
-  // If opened inside real Telegram Mini App, Continue with Telegram & auto-create shop automatically
+  useEffect(() => {
+    if (ownerVerified && currentOwnerShop) {
+      setTgVerified(true);
+      setCreatedShop(currentOwnerShop);
+    }
+  }, [ownerVerified, currentOwnerShop]);
+
+  // If opened inside a genuine signed Telegram Mini App, verify initData cryptographically and auto-create/resume shop
   useEffect(() => {
     if (autoBootRanRef.current) return;
-    const tgUser = (
+    const tgWebApp = (
       window as Window & {
-        Telegram?: {WebApp?: {initDataUnsafe?: {user?: {id?: number | string}}}};
+        Telegram?: {WebApp?: {initData?: string}};
       }
-    ).Telegram?.WebApp?.initDataUnsafe?.user;
-    if (tgUser?.id) {
+    ).Telegram?.WebApp;
+    if (tgWebApp?.initData) {
       autoBootRanRef.current = true;
-      const res = autoContinueWithTelegram();
-      setCreatedShop(res.shop);
-      setTgVerified(true);
+      setSubmitting(true);
+      void authenticateTelegramWebApp(tgWebApp.initData)
+        .then((res) => {
+          if (res.ok && res.shop) {
+            setCreatedShop(res.shop);
+            setTgVerified(true);
+          }
+        })
+        .finally(() => setSubmitting(false));
     }
-  }, [autoContinueWithTelegram]);
+  }, [authenticateTelegramWebApp]);
 
   const normalizedSlug = useMemo(
     () => slug.toLowerCase().trim().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, ''),
@@ -108,42 +131,51 @@ export const TelegramWizardView: React.FC = () => {
     [shops, normalizedSlug],
   );
 
-  const handleAutoContinue = (useCustomFields = false) => {
-    const res = autoContinueWithTelegram(
-      useCustomFields
-        ? {
-            telegramUserId: tgIdInput,
-            username: tgUsername,
-            firstName: tgFirstName,
-            lastName: tgLastName,
-            phone: tgPhone,
-            shopTypeSlug,
-          }
-        : undefined,
-    );
-    setCreatedShop(res.shop);
-    setTgVerified(true);
+  const handleAutoContinue = async (useCustomFields = false) => {
+    if (submitting) return;
+    if (useCustomFields && tgPasscode.trim() && tgPasscode.trim().length < 6) {
+      pushToast('error', 'Passcode must be at least 6 characters.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await autoContinueWithTelegram(
+        useCustomFields
+          ? {
+              telegramUserId: tgIdInput.trim(),
+              username: tgUsername.trim(),
+              firstName: tgFirstName.trim(),
+              lastName: tgLastName.trim(),
+              phone: tgPhone.trim(),
+              passcode: tgPasscode.trim() || undefined,
+              shopTypeSlug,
+            }
+          : undefined,
+      );
+      if (res.ok && res.shop) {
+        setCreatedShop(res.shop);
+        setTgVerified(true);
+      }
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleManualWizardStart = (e: React.FormEvent) => {
     e.preventDefault();
-    const res = registerTelegramUser({
-      telegramUserId: tgIdInput.trim(),
-      username: tgUsername.trim(),
-      firstName: tgFirstName.trim(),
-      lastName: tgLastName.trim(),
-      phone: tgPhone.trim(),
-    });
-    setTgVerified(true);
-    if (res.existingShop) {
-      setCreatedShop(res.existingShop);
-      pushToast('info', `Welcome back! Loaded your existing shop (${res.existingShop.name.en}).`);
-    } else {
-      pushToast('success', 'Telegram connected. Customize your shop details below.');
+    if (!tgIdInput.trim() || !tgUsername.trim() || !tgFirstName.trim()) {
+      pushToast('error', 'Telegram User ID, Username, and First Name are required.');
+      return;
     }
+    setTelegramHandle(`@${tgUsername.trim().replace(/^@/, '')}`);
+    setAdminOrderLink(`https://t.me/${tgUsername.trim().replace(/^@/, '')}`);
+    setPhone(tgPhone.trim());
+    setWizardModeUnlocked(true);
+    setTgVerified(true);
+    pushToast('info', 'Configure your 10-step storefront below and set an owner passcode to publish.');
   };
 
-  const handlePublish = () => {
+  const handlePublish = async () => {
     setWizardError(null);
     if (!nameKm.trim() || !nameEn.trim()) {
       setWizardError('Both Khmer and English shop names are required.');
@@ -153,37 +185,62 @@ export const TelegramWizardView: React.FC = () => {
       setWizardError('Please provide a unique shop slug.');
       return;
     }
-    const result = createShopFromWizard({
-      shopTypeSlug,
-      slug: normalizedSlug,
-      name: {km: nameKm.trim(), en: nameEn.trim()},
-      description: {km: descKm.trim(), en: descEn.trim()},
-      logoText: logoText.trim().slice(0, 3).toUpperCase() || 'SM',
-      bannerUrl: bannerUrl.trim() || undefined,
-      defaultLanguage,
-      currency,
-      exchangeRate,
-      status: 'active',
-      phone: phone.trim(),
-      telegramHandle: telegramHandle.trim(),
-      address: address.trim(),
-      paymentQrAccountName: `${tgFirstName} ${tgLastName}`.toUpperCase(),
-      paymentQrBankName: 'ABA / Bakong KHQR',
-      paymentQrPayload: `KHQR:${normalizedSlug}:${phone}`,
-      adminOrderLink: adminOrderLink.trim() || `https://t.me/${tgUsername.trim().replace(/^@/, '')}`,
-      codEnabled: true,
-      adminLinkEnabled: true,
-      qrEnabled: true,
-      autoSendTelegramOrderSummary: true,
-    });
-    if (!result.ok) {
-      setWizardError(result.error || 'Could not create shop.');
+    if (wizardPasscode.trim().length < 6) {
+      setWizardError('Owner access passcode must be at least 6 characters.');
       return;
     }
-    setCreatedShop(result.shop || null);
+    if (wizardPasscode.trim() !== wizardPasscodeConfirm.trim()) {
+      setWizardError('Passcode confirmation does not match.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const result = await createShopFromWizard(
+        {
+          shopTypeSlug,
+          slug: normalizedSlug,
+          name: {km: nameKm.trim(), en: nameEn.trim()},
+          description: {km: descKm.trim(), en: descEn.trim()},
+          logoText: logoText.trim().slice(0, 3).toUpperCase() || 'SM',
+          bannerUrl: bannerUrl.trim() || undefined,
+          defaultLanguage,
+          currency,
+          exchangeRate,
+          status: 'active',
+          phone: phone.trim(),
+          telegramHandle: telegramHandle.trim(),
+          address: address.trim(),
+          paymentQrAccountName: `${tgFirstName} ${tgLastName}`.trim().toUpperCase(),
+          paymentQrBankName: 'ABA / Bakong KHQR',
+          paymentQrPayload: `KHQR:${normalizedSlug}:${phone}`,
+          adminOrderLink: adminOrderLink.trim() || `https://t.me/${tgUsername.trim().replace(/^@/, '')}`,
+          codEnabled: true,
+          adminLinkEnabled: true,
+          qrEnabled: true,
+          autoSendTelegramOrderSummary: true,
+        },
+        {
+          telegramUserId: tgIdInput.trim(),
+          username: tgUsername.trim(),
+          firstName: tgFirstName.trim(),
+          lastName: tgLastName.trim(),
+          phone: tgPhone.trim(),
+          passcode: wizardPasscode.trim(),
+        },
+      );
+      if (!result.ok) {
+        setWizardError(result.error || 'Could not create shop.');
+        return;
+      }
+      setCreatedShop(result.shop || null);
+      setWizardModeUnlocked(false);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const activeCreatedShop = createdShop || (tgVerified ? currentOwnerShop : null);
+  const activeCreatedShop = createdShop || (ownerVerified ? currentOwnerShop : null);
   const storefrontUrl = `${window.location.origin}/#/shop/${activeCreatedShop?.slug || normalizedSlug}`;
 
   const downloadQrSvg = () => {
@@ -218,7 +275,7 @@ export const TelegramWizardView: React.FC = () => {
       </header>
 
       <main className="mx-auto max-w-5xl px-4 sm:px-6 py-6 sm:py-8">
-        {!tgVerified ? (
+        {!tgVerified && !wizardModeUnlocked ? (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 sm:gap-8 items-start">
             {/* Instant 1-Click Telegram Bot Launcher */}
             <div className="soft-card p-5 sm:p-6 space-y-5">
@@ -243,25 +300,28 @@ export const TelegramWizardView: React.FC = () => {
 
               <button
                 type="button"
-                onClick={() => handleAutoContinue(false)}
-                className="soft-btn-primary w-full inline-flex items-center justify-center gap-2 min-h-[48px] rounded-full py-3 px-5 text-sm font-bold"
+                disabled={submitting}
+                onClick={() => void handleAutoContinue(false)}
+                className="soft-btn-primary w-full inline-flex items-center justify-center gap-2 min-h-[48px] rounded-full py-3 px-5 text-sm font-bold disabled:opacity-50"
               >
                 <Sparkles className="h-4 w-4" />
-                Continue with Telegram (បង្កើតហាង Auto)
+                {submitting ? 'Creating Shop...' : 'Continue with Telegram (បង្កើតហាង Auto)'}
               </button>
 
               <div className="grid grid-cols-2 gap-2.5 text-xs">
                 <button
                   type="button"
-                  onClick={() => handleAutoContinue(false)}
-                  className="rounded-xl bg-[#f4f6ff] hover:bg-[#eef0ff] py-2.5 text-center font-semibold text-[#544ee8] transition-colors"
+                  disabled={submitting}
+                  onClick={() => void handleAutoContinue(false)}
+                  className="rounded-xl bg-[#f4f6ff] hover:bg-[#eef0ff] py-2.5 text-center font-semibold text-[#544ee8] transition-colors disabled:opacity-50"
                 >
                   Open SUPER MINI SHOP
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleAutoContinue(false)}
-                  className="rounded-xl bg-[#f4f6ff] hover:bg-[#eef0ff] py-2.5 text-center font-semibold text-[#544ee8] transition-colors"
+                  disabled={submitting}
+                  onClick={() => void handleAutoContinue(false)}
+                  className="rounded-xl bg-[#f4f6ff] hover:bg-[#eef0ff] py-2.5 text-center font-semibold text-[#544ee8] transition-colors disabled:opacity-50"
                 >
                   Create My Shop
                 </button>
@@ -294,14 +354,15 @@ export const TelegramWizardView: React.FC = () => {
                     <li>ភ្ជាប់គណនី Telegram ស្វ័យប្រវត្តិ (Auto Telegram Profile)</li>
                     <li>បង្កើតតំណភ្ជាប់ហាងផ្ទាល់ខ្លួន (/shop/...) និង QR Code</li>
                     <li>បើកមុខងារបង់ប្រាក់ ទិញផ្ទាល់, ផ្ញើ Link ទៅ Admin និង KHQR</li>
-                    <li>ចូលកែប្រែព័ត៌មានហាង ប្រភេទហាង និងទំនិញតាមក្រោយក្នុង Admin</li>
+                    <li>បង្កើតលេខកូដសម្ងាត់ (Passcode) សម្រាប់ចូលគ្រប់គ្រងហាងដោយសុវត្ថិភាព</li>
                   </ul>
                   <button
                     type="button"
-                    onClick={() => handleAutoContinue(false)}
-                    className="soft-btn-primary mt-2 w-full rounded-full py-2.5 text-xs font-bold"
+                    disabled={submitting}
+                    onClick={() => void handleAutoContinue(false)}
+                    className="soft-btn-primary mt-2 w-full rounded-full py-2.5 text-xs font-bold disabled:opacity-50"
                   >
-                    បង្កើតហាង Auto ឥឡូវនេះ →
+                    {submitting ? 'Creating Shop...' : 'បង្កើតហាង Auto ឥឡូវនេះ →'}
                   </button>
                 </div>
               ) : (
@@ -309,7 +370,7 @@ export const TelegramWizardView: React.FC = () => {
                   id="tg-auth-form"
                   onSubmit={(e) => {
                     e.preventDefault();
-                    handleAutoContinue(true);
+                    void handleAutoContinue(true);
                   }}
                   className="space-y-3"
                 >
@@ -379,11 +440,25 @@ export const TelegramWizardView: React.FC = () => {
                     </div>
                   </div>
 
+                  <div>
+                    <label className="block text-xs font-semibold text-[#4b5378]">
+                      Owner Access Passcode (optional · auto-generated if blank)
+                    </label>
+                    <input
+                      type="password"
+                      value={tgPasscode}
+                      onChange={(e) => setTgPasscode(e.target.value)}
+                      placeholder="Minimum 6 characters"
+                      className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
+                    />
+                  </div>
+
                   <button
                     type="submit"
-                    className="soft-btn-primary w-full rounded-full py-2.5 text-xs font-bold"
+                    disabled={submitting}
+                    className="soft-btn-primary w-full rounded-full py-2.5 text-xs font-bold disabled:opacity-50"
                   >
-                    Continue with Telegram & Auto-Create Shop
+                    {submitting ? 'Creating Shop...' : 'Continue with Telegram & Auto-Create Shop'}
                   </button>
                   <button
                     type="button"
@@ -405,8 +480,34 @@ export const TelegramWizardView: React.FC = () => {
               {pick(activeCreatedShop.name)} is Live!
             </h2>
             <p className="mt-1 text-sm text-[#7880a0]">
-              Telegram @{currentProfile.username} connected & shop auto-created. Edit all shop info anytime in Admin.
+              Telegram @{currentProfile.username} connected & shop persisted on server. Edit all shop info anytime in Admin.
             </p>
+
+            {ownerRecoveryCode && (
+              <div className="mt-5 rounded-2xl bg-amber-50 border border-amber-200 p-4 text-left text-xs space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-bold text-amber-900">
+                    <KeyRound className="h-4 w-4" /> One-Time Owner Login Passcode (Save This!)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(ownerRecoveryCode);
+                      pushToast('success', 'Owner recovery passcode copied.');
+                    }}
+                    className="rounded-full bg-white px-2.5 py-1 text-[11px] font-bold text-amber-900 shadow-xs"
+                  >
+                    Copy Code
+                  </button>
+                </div>
+                <div className="rounded-xl bg-white px-3 py-2 font-mono text-sm font-bold tracking-wider text-[#1e2547] select-all">
+                  {ownerRecoveryCode}
+                </div>
+                <p className="text-[11px] text-amber-800">
+                  Use <strong>@{currentProfile.username}</strong> and this code to sign into Shop Owner Dashboard later, or change it anytime inside Shop Settings.
+                </p>
+              </div>
+            )}
 
             <div className="mt-6 flex justify-center">
               <div className="soft-card-sm bg-white p-4">
@@ -428,6 +529,7 @@ export const TelegramWizardView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
+                  clearOwnerRecoveryCode();
                   setOwnerInitialTab('myShop');
                   setWorkspace('owner');
                 }}
@@ -467,9 +569,11 @@ export const TelegramWizardView: React.FC = () => {
             <div className="mt-4 pt-3 border-t border-[#eef0ff]">
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
+                  await logoutShopOwner(false);
                   setCreatedShop(null);
                   setTgVerified(false);
+                  setWizardModeUnlocked(false);
                   setTgIdInput(String(Math.floor(500000000 + Math.random() * 99999999)));
                 }}
                 className="text-xs font-semibold text-[#7880a0] hover:text-[#544ee8]"
@@ -705,16 +809,41 @@ export const TelegramWizardView: React.FC = () => {
 
               {step === 10 && (
                 <div className="max-w-lg space-y-4">
-                  <h2 className="text-sm font-bold text-[#1e2547]">10. Ready to Publish Your Shop</h2>
+                  <h2 className="text-sm font-bold text-[#1e2547]">10. Set Owner Passcode & Publish Your Shop</h2>
                   <p className="text-sm text-[#7880a0]">
-                    Publishing activates your public storefront URL, creates your Free Starter subscription, and links your Telegram owner account.
+                    Publishing activates your public storefront URL, creates your Free Starter subscription, and protects your Shop Owner Dashboard with an encrypted passcode.
                   </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-[#4b5378]">Owner Passcode (min 6 chars)</label>
+                      <input
+                        type="password"
+                        value={wizardPasscode}
+                        onChange={(e) => setWizardPasscode(e.target.value)}
+                        placeholder="Minimum 6 characters"
+                        required
+                        className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-[#4b5378]">Confirm Passcode</label>
+                      <input
+                        type="password"
+                        value={wizardPasscodeConfirm}
+                        onChange={(e) => setWizardPasscodeConfirm(e.target.value)}
+                        placeholder="Re-enter passcode"
+                        required
+                        className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
+                      />
+                    </div>
+                  </div>
                   <button
                     type="button"
-                    onClick={handlePublish}
-                    className="soft-btn-primary rounded-full px-6 py-3 text-sm font-semibold"
+                    disabled={submitting}
+                    onClick={() => void handlePublish()}
+                    className="soft-btn-primary rounded-full px-6 py-3 text-sm font-semibold disabled:opacity-50"
                   >
-                    Publish Shop Now
+                    {submitting ? 'Publishing Shop...' : 'Publish Shop Now'}
                   </button>
                 </div>
               )}

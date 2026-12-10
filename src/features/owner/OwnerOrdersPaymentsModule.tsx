@@ -7,6 +7,7 @@ import {
   buildCustomerTelegramSendHref,
   buildOrderShareUrl,
 } from '../../lib/orderLink';
+import {sanitizeSafeHref, sanitizeSafeImageSrc} from '../../lib/sanitize';
 import {useApp} from '../../stores/AppContext';
 import type {Order, OrderStatus, PaymentMethod, Shop} from '../../types';
 
@@ -182,7 +183,8 @@ export const OwnerOrdersModule: React.FC<{shop: Shop}> = ({shop}) => {
                         {(() => {
                           const payUrl = buildOrderShareUrl(shop.slug, o.orderNumber, o.trackingToken, {pay: true});
                           const tgMsg = buildCustomerPaymentTelegramMessage(shop, o, payUrl);
-                          const tgHref = buildCustomerTelegramSendHref(o.customerTelegram, payUrl, tgMsg);
+                          const tgHref = sanitizeSafeHref(buildCustomerTelegramSendHref(o.customerTelegram, payUrl, tgMsg));
+                          if (!tgHref) return null;
                           return (
                             <a
                               href={tgHref}
@@ -190,7 +192,7 @@ export const OwnerOrdersModule: React.FC<{shop: Shop}> = ({shop}) => {
                               rel="noopener noreferrer"
                               onClick={() => {
                                 navigator.clipboard?.writeText(tgMsg);
-                                markOrderTelegramSent(o.id);
+                                void markOrderTelegramSent(o.id);
                               }}
                               title="Send direct payment link & item summary via Telegram"
                               className="soft-btn-primary inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-semibold whitespace-nowrap"
@@ -204,7 +206,7 @@ export const OwnerOrdersModule: React.FC<{shop: Shop}> = ({shop}) => {
                           <button
                             key={next}
                             type="button"
-                            onClick={() => transitionOrderStatus(o.id, next)}
+                            onClick={() => void transitionOrderStatus(o.id, next)}
                             className={`rounded-full px-3 py-1 text-xs font-semibold ${
                               next === 'Cancelled' || next === 'Refunded'
                                 ? 'bg-rose-50 text-rose-700 hover:bg-rose-100'
@@ -239,10 +241,12 @@ export const OwnerOrdersModule: React.FC<{shop: Shop}> = ({shop}) => {
           {pay: true},
         );
         const tgMessage = buildCustomerPaymentTelegramMessage(shop, activeSelectedOrder, payUrl);
-        const tgHref = buildCustomerTelegramSendHref(
-          telegramInput || activeSelectedOrder.customerTelegram,
-          payUrl,
-          tgMessage,
+        const tgHref = sanitizeSafeHref(
+          buildCustomerTelegramSendHref(
+            telegramInput || activeSelectedOrder.customerTelegram,
+            payUrl,
+            tgMessage,
+          ),
         );
         return (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1e2547]/45 backdrop-blur-xs p-4">
@@ -354,18 +358,20 @@ export const OwnerOrdersModule: React.FC<{shop: Shop}> = ({shop}) => {
                   placeholder="Customer @telegram_username (blank = Telegram share picker)"
                   className="flex-1 rounded-xl bg-white px-3 py-2 text-xs text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
                 />
-                <a
-                  href={tgHref}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(tgMessage);
-                    markOrderTelegramSent(activeSelectedOrder.id, telegramInput);
-                  }}
-                  className="soft-btn-primary inline-flex items-center justify-center gap-1.5 rounded-full px-4 py-2 text-xs font-bold whitespace-nowrap"
-                >
-                  <Send className="h-3.5 w-3.5" /> Send via Telegram
-                </a>
+                {tgHref && (
+                  <a
+                    href={tgHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(tgMessage);
+                      void markOrderTelegramSent(activeSelectedOrder.id, telegramInput);
+                    }}
+                    className="soft-btn-primary inline-flex items-center justify-center gap-1.5 rounded-full px-4 py-2 text-xs font-bold whitespace-nowrap"
+                  >
+                    <Send className="h-3.5 w-3.5" /> Send via Telegram
+                  </a>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -411,6 +417,7 @@ export const OwnerPaymentsModule: React.FC<{shop: Shop}> = ({shop}) => {
   const [search, setSearch] = useState('');
   const [selectedOrderId, setSelectedOrderId] = useState<string>('');
   const [previewReceipt, setPreviewReceipt] = useState<string | null>(null);
+  const [verifying, setVerifying] = useState(false);
 
   const shopOrders = useMemo(() => {
     const priority = (s: Order['paymentStatus']) =>
@@ -446,16 +453,21 @@ export const OwnerPaymentsModule: React.FC<{shop: Shop}> = ({shop}) => {
   const activeOrder = filteredOrders.find((o) => o.id === selectedOrderId) || filteredOrders[0] || null;
   const pendingCount = shopOrders.filter((o) => o.paymentStatus === 'Pending Verification').length;
 
-  const handleInstantApprove = (order: Order) => {
-    const decision =
-      order.paymentMethod === 'cod' ? 'cod_collected' : 'approved';
-    verifyOrderPayment(order.id, decision, noteByOrder[order.id]);
-    // Auto-advance to the next pending verification order if available
-    const nextPending = shopOrders.find(
-      (o) => o.id !== order.id && o.paymentStatus === 'Pending Verification',
-    );
-    if (nextPending) {
-      setSelectedOrderId(nextPending.id);
+  const handleInstantApprove = async (order: Order) => {
+    if (verifying) return;
+    setVerifying(true);
+    try {
+      const decision =
+        order.paymentMethod === 'cod' ? 'cod_collected' : 'approved';
+      await verifyOrderPayment(order.id, decision, noteByOrder[order.id]);
+      const nextPending = shopOrders.find(
+        (o) => o.id !== order.id && o.paymentStatus === 'Pending Verification',
+      );
+      if (nextPending) {
+        setSelectedOrderId(nextPending.id);
+      }
+    } finally {
+      setVerifying(false);
     }
   };
 
@@ -583,7 +595,8 @@ export const OwnerPaymentsModule: React.FC<{shop: Shop}> = ({shop}) => {
               {pay: true},
             );
             const tgMsg = buildCustomerPaymentTelegramMessage(shop, activeOrder, shareUrl);
-            const tgHref = buildCustomerTelegramSendHref(activeOrder.customerTelegram, shareUrl, tgMsg);
+            const tgHref = sanitizeSafeHref(buildCustomerTelegramSendHref(activeOrder.customerTelegram, shareUrl, tgMsg));
+            const safeReceiptSrc = sanitizeSafeImageSrc(activeOrder.receiptImageData);
             return (
               <div className="xl:col-span-8 soft-card p-5 sm:p-6">
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-stretch">
@@ -593,18 +606,18 @@ export const OwnerPaymentsModule: React.FC<{shop: Shop}> = ({shop}) => {
                       <span className="text-xs font-bold text-[#1e2547]">
                         {activeOrder.receiptImageData ? 'Uploaded QR Receipt' : 'Payment Proof'}
                       </span>
-                      {activeOrder.receiptImageData && activeOrder.receiptImageData.startsWith('data:image') && (
+                      {safeReceiptSrc && (
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => setPreviewReceipt(activeOrder.receiptImageData || null)}
+                            onClick={() => setPreviewReceipt(safeReceiptSrc)}
                             className="soft-btn-secondary inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold"
                             title="Zoom receipt"
                           >
                             <Maximize2 className="h-3 w-3" /> Zoom
                           </button>
                           <a
-                            href={activeOrder.receiptImageData}
+                            href={safeReceiptSrc}
                             download={`${activeOrder.orderNumber}-receipt.png`}
                             className="soft-btn-secondary inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold"
                             title="Download receipt"
@@ -617,15 +630,15 @@ export const OwnerPaymentsModule: React.FC<{shop: Shop}> = ({shop}) => {
 
                     <div className="flex-1 flex items-center justify-center rounded-xl bg-white p-3 min-h-[260px]">
                       {activeOrder.receiptImageData ? (
-                        activeOrder.receiptImageData.startsWith('data:image') ? (
+                        safeReceiptSrc ? (
                           <button
                             type="button"
-                            onClick={() => setPreviewReceipt(activeOrder.receiptImageData || null)}
+                            onClick={() => setPreviewReceipt(safeReceiptSrc)}
                             className="w-full flex items-center justify-center group"
                             title="Click to inspect full receipt"
                           >
                             <img
-                              src={activeOrder.receiptImageData}
+                              src={safeReceiptSrc}
                               alt={`Receipt for ${activeOrder.orderNumber}`}
                               className="max-h-[360px] w-full rounded-lg object-contain transition-transform group-hover:scale-[1.01]"
                             />
@@ -782,44 +795,52 @@ export const OwnerPaymentsModule: React.FC<{shop: Shop}> = ({shop}) => {
                           <div className="flex flex-wrap items-center gap-2.5">
                             <button
                               type="button"
-                              onClick={() => handleInstantApprove(activeOrder)}
-                              className="soft-btn-primary inline-flex flex-1 items-center justify-center gap-1.5 rounded-full py-2.5 px-4 text-xs font-bold"
+                              disabled={verifying}
+                              onClick={() => void handleInstantApprove(activeOrder)}
+                              className="soft-btn-primary inline-flex flex-1 items-center justify-center gap-1.5 rounded-full py-2.5 px-4 text-xs font-bold disabled:opacity-50"
                             >
                               <CheckCircle2 className="h-4 w-4" />
-                              {activeOrder.paymentMethod === 'qr'
-                                ? 'Approve Receipt & Confirm Order'
-                                : activeOrder.paymentMethod === 'admin_link'
-                                  ? 'Confirm Admin-Link Paid'
-                                  : 'Confirm Direct / COD Paid'}
+                              {verifying
+                                ? 'Approving...'
+                                : activeOrder.paymentMethod === 'qr'
+                                  ? 'Approve Receipt & Confirm Order'
+                                  : activeOrder.paymentMethod === 'admin_link'
+                                    ? 'Confirm Admin-Link Paid'
+                                    : 'Confirm Direct / COD Paid'}
                             </button>
                             {activeOrder.paymentMethod === 'qr' && activeOrder.paymentStatus !== 'Rejected' && (
                               <button
                                 type="button"
-                                onClick={() =>
-                                  verifyOrderPayment(
+                                disabled={verifying}
+                                onClick={async () => {
+                                  setVerifying(true);
+                                  await verifyOrderPayment(
                                     activeOrder.id,
                                     'rejected',
                                     noteByOrder[activeOrder.id],
-                                  )
-                                }
-                                className="inline-flex items-center justify-center gap-1 rounded-full bg-rose-50 px-4 py-2.5 text-xs font-bold text-rose-700 hover:bg-rose-100"
+                                  );
+                                  setVerifying(false);
+                                }}
+                                className="inline-flex items-center justify-center gap-1 rounded-full bg-rose-50 px-4 py-2.5 text-xs font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
                               >
                                 <XCircle className="h-4 w-4" /> Reject
                               </button>
                             )}
-                            <a
-                              href={tgHref}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              onClick={() => {
-                                navigator.clipboard?.writeText(tgMsg);
-                                markOrderTelegramSent(activeOrder.id);
-                              }}
-                              className="soft-btn-secondary inline-flex items-center justify-center gap-1.5 rounded-full px-4 py-2.5 text-xs font-semibold"
-                            >
-                              <Send className="h-3.5 w-3.5" />
-                              {activeOrder.telegramDispatchAt ? 'Resend Telegram Pay Link' : 'Send Direct Payment Link (Telegram)'}
-                            </a>
+                            {tgHref && tgHref !== '#' && (
+                              <a
+                                href={tgHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={() => {
+                                  navigator.clipboard?.writeText(tgMsg);
+                                  void markOrderTelegramSent(activeOrder.id);
+                                }}
+                                className="soft-btn-secondary inline-flex items-center justify-center gap-1.5 rounded-full px-4 py-2.5 text-xs font-semibold"
+                              >
+                                <Send className="h-3.5 w-3.5" />
+                                {activeOrder.telegramDispatchAt ? 'Resend Telegram Pay Link' : 'Send Direct Payment Link (Telegram)'}
+                              </a>
+                            )}
                           </div>
                         </>
                       )}
@@ -832,19 +853,23 @@ export const OwnerPaymentsModule: React.FC<{shop: Shop}> = ({shop}) => {
         </div>
       )}
 
-      {previewReceipt && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1e2547]/55 backdrop-blur-xs p-4">
-          <div className="soft-card w-full max-w-lg p-5 space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-bold text-[#1e2547]">Uploaded Customer Receipt</span>
-              <button type="button" onClick={() => setPreviewReceipt(null)} className="soft-icon-tile p-1.5">
-                <X className="h-4 w-4" />
-              </button>
+      {previewReceipt && (() => {
+        const safeModalSrc = sanitizeSafeImageSrc(previewReceipt);
+        if (!safeModalSrc) return null;
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1e2547]/55 backdrop-blur-xs p-4">
+            <div className="soft-card w-full max-w-lg p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-bold text-[#1e2547]">Uploaded Customer Receipt</span>
+                <button type="button" onClick={() => setPreviewReceipt(null)} className="soft-icon-tile p-1.5">
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <img src={safeModalSrc} alt="Full payment receipt" className="max-h-[75vh] w-full rounded-2xl bg-[#f4f6ff] object-contain" />
             </div>
-            <img src={previewReceipt} alt="Full payment receipt" className="max-h-[75vh] w-full rounded-2xl bg-[#f4f6ff] object-contain" />
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

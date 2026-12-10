@@ -1,9 +1,10 @@
 import React, {useEffect, useMemo, useState} from 'react';
-import {Copy, ExternalLink, Plus, QrCode, Trash2, Upload} from 'lucide-react';
+import {Copy, ExternalLink, KeyRound, Plus, QrCode, Trash2, Upload} from 'lucide-react';
 import {QRCodeSVG} from 'qrcode.react';
 import {EmptyState, StatusLabel} from '../../components/common/UIPrimitives';
 import {useTranslation} from '../../i18n';
 import {normalizeAdminLink} from '../../lib/orderLink';
+import {readValidatedImageFile, sanitizeSafeImageSrc} from '../../lib/sanitize';
 import {useApp} from '../../stores/AppContext';
 import type {Locale, Shop, ShopTypeSlug, StockMovement} from '../../types';
 
@@ -68,12 +69,12 @@ export const OwnerInventoryModule: React.FC<{shop: Shop}> = ({shop}) => {
     [stockMovements, shop.id],
   );
 
-  const handleAdjust = (e: React.FormEvent) => {
+  const handleAdjust = async (e: React.FormEvent) => {
     e.preventDefault();
     const targetId = selectedProdId || shopProducts[0]?.id;
     if (!targetId) return;
     const mType: StockMovement['movementType'] = delta >= 0 ? 'adjustment_in' : 'adjustment_out';
-    const res = adjustStock({
+    const res = await adjustStock({
       shopId: shop.id,
       productId: targetId,
       delta,
@@ -395,6 +396,8 @@ export const OwnerReportsAndLinkModule: React.FC<{
     platformPayments,
     tickets,
     updateShop,
+    changeOwnerPassword,
+    ownerRecoveryCode,
     submitSubscriptionPayment,
     addSupportTicket,
     setActiveStoreSlug,
@@ -431,6 +434,17 @@ export const OwnerReportsAndLinkModule: React.FC<{
   const [ticketSubj, setTicketSubj] = useState('');
   const [ticketMsg, setTicketMsg] = useState('');
 
+  // Subscription upgrade receipt state
+  const [subReceiptData, setSubReceiptData] = useState('');
+  const [subReceiptFileName, setSubReceiptFileName] = useState('');
+  const [submittingSub, setSubmittingSub] = useState(false);
+
+  // Owner Passcode Rotation state
+  const [currentPass, setCurrentPass] = useState('');
+  const [newPass, setNewPass] = useState('');
+  const [confirmNewPass, setConfirmNewPass] = useState('');
+  const [passUpdating, setPassUpdating] = useState(false);
+
   useEffect(() => {
     setShopTypeSlug(shop.shopTypeSlug);
     setNameKm(shop.name.km);
@@ -457,12 +471,16 @@ export const OwnerReportsAndLinkModule: React.FC<{
     setRate(shop.exchangeRate);
   }, [shop]);
 
-  const handleQrImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleQrImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => setQrImageUrl(String(reader.result || ''));
-    reader.readAsDataURL(file);
+    const res = await readValidatedImageFile(file);
+    if (!res.ok) {
+      pushToast('error', res.error);
+    } else {
+      setQrImageUrl(res.dataUrl);
+    }
+    e.target.value = '';
   };
 
   const shopOrders = useMemo(() => orders.filter((o) => o.shopId === shop.id), [orders, shop.id]);
@@ -572,14 +590,68 @@ export const OwnerReportsAndLinkModule: React.FC<{
     const sub = subscriptions.find((s) => s.shopId === shop.id);
     const currentPlan = plans.find((p) => p.id === sub?.planId) || plans[0];
     const history = platformPayments.filter((pp) => pp.shopId === shop.id);
+    const safeSubReceipt = sanitizeSafeImageSrc(subReceiptData);
     return (
       <div className="space-y-6">
         <div>
           <h2 className="text-xl font-bold text-[#1e2547]">Platform Subscription</h2>
           <p className="text-xs text-[#7880a0]">
-            Current Plan: <strong className="text-[#1e2547]">{pick(currentPlan.name)}</strong> · Status: {sub?.status} · Ends {sub ? formatDate(sub.endsAt) : '—'}
+            Current Plan: <strong className="text-[#1e2547]">{currentPlan ? pick(currentPlan.name) : '—'}</strong> · Status: {sub?.status} · Ends {sub ? formatDate(sub.endsAt) : '—'}
           </p>
         </div>
+
+        {/* Receipt uploader for paid plan upgrades */}
+        <div className="soft-card p-5 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-sm font-bold text-[#1e2547]">Upload Subscription Payment Receipt</div>
+              <p className="text-[#7880a0]">
+                Required before submitting a paid plan upgrade for Super Admin verification (PNG, JPG, or WebP · max 2MB).
+              </p>
+            </div>
+            <label className="soft-btn-secondary inline-flex cursor-pointer items-center gap-1.5 rounded-full px-4 py-2 font-semibold">
+              <Upload className="h-3.5 w-3.5" />
+              {safeSubReceipt ? 'Replace Receipt Image' : 'Choose Receipt Image'}
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  const res = await readValidatedImageFile(file);
+                  if (!res.ok) {
+                    pushToast('error', res.error);
+                  } else {
+                    setSubReceiptData(res.dataUrl);
+                    setSubReceiptFileName(file.name);
+                  }
+                  e.target.value = '';
+                }}
+                className="hidden"
+              />
+            </label>
+          </div>
+          {safeSubReceipt && (
+            <div className="flex items-center gap-3 rounded-2xl bg-[#f4f6ff] p-3">
+              <img src={safeSubReceipt} alt="Upgrade receipt preview" className="h-16 w-16 rounded-xl object-cover bg-white" />
+              <div className="flex-1 min-w-0">
+                <div className="font-semibold text-[#1e2547] truncate">{subReceiptFileName || 'Receipt attached'}</div>
+                <div className="text-[#544ee8]">Ready to submit with plan upgrade</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSubReceiptData('');
+                  setSubReceiptFileName('');
+                }}
+                className="text-rose-600 font-semibold"
+              >
+                Remove
+              </button>
+            </div>
+          )}
+        </div>
+
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           {plans.map((pl) => (
             <div key={pl.id} className="soft-card flex flex-col justify-between p-5">
@@ -593,11 +665,23 @@ export const OwnerReportsAndLinkModule: React.FC<{
               </div>
               <button
                 type="button"
-                disabled={pl.id === currentPlan.id}
-                onClick={() => submitSubscriptionPayment(shop.id, pl.id, 'SUBSCRIPTION_RECEIPT_UPLOADED')}
+                disabled={pl.id === currentPlan?.id || submittingSub}
+                onClick={async () => {
+                  if (pl.priceMonthly > 0 && !safeSubReceipt) {
+                    pushToast('error', 'Please upload a payment receipt image above first.');
+                    return;
+                  }
+                  setSubmittingSub(true);
+                  const res = await submitSubscriptionPayment(shop.id, pl.id, safeSubReceipt || '');
+                  setSubmittingSub(false);
+                  if (res.ok) {
+                    setSubReceiptData('');
+                    setSubReceiptFileName('');
+                  }
+                }}
                 className="soft-btn-primary mt-4 w-full rounded-full py-2.5 text-xs font-semibold disabled:opacity-40"
               >
-                {pl.id === currentPlan.id ? 'Current Plan' : 'Submit Upgrade Receipt'}
+                {pl.id === currentPlan?.id ? 'Current Plan' : submittingSub ? 'Submitting...' : 'Submit Upgrade Receipt'}
               </button>
             </div>
           ))}
@@ -660,15 +744,17 @@ export const OwnerReportsAndLinkModule: React.FC<{
   }
 
   // myShop or settings
+  const safeQrPreview = sanitizeSafeImageSrc(qrImageUrl);
+
   return (
     <div className="max-w-2xl space-y-6">
       <h2 className="text-xl font-bold text-[#1e2547]">
         {section === 'myShop' ? 'My Shop Profile & Status' : 'Shop Currency, Admin Link & Payment QR Settings'}
       </h2>
       <form
-        onSubmit={(e) => {
+        onSubmit={async (e) => {
           e.preventDefault();
-          const res = updateShop(shop.id, {
+          const res = await updateShop(shop.id, {
             shopTypeSlug,
             name: {km: nameKm, en: nameEn},
             description: {km: descKm, en: descEn},
@@ -756,13 +842,17 @@ export const OwnerReportsAndLinkModule: React.FC<{
                 <Upload className="h-3.5 w-3.5" />
                 <input
                   type="file"
-                  accept="image/*"
-                  onChange={(e) => {
+                  accept="image/png,image/jpeg,image/webp"
+                  onChange={async (e) => {
                     const file = e.target.files?.[0];
                     if (!file) return;
-                    const reader = new FileReader();
-                    reader.onload = () => setBannerUrl(String(reader.result || ''));
-                    reader.readAsDataURL(file);
+                    const res = await readValidatedImageFile(file);
+                    if (!res.ok) {
+                      pushToast('error', res.error);
+                    } else {
+                      setBannerUrl(res.dataUrl);
+                    }
+                    e.target.value = '';
                   }}
                   className="hidden"
                 />
@@ -795,7 +885,7 @@ export const OwnerReportsAndLinkModule: React.FC<{
             <label className="block text-xs font-semibold text-[#4b5378]">Primary Currency</label>
             <select
               value={shop.currency}
-              onChange={(e) => updateShop(shop.id, {currency: e.target.value as Shop['currency']})}
+              onChange={(e) => void updateShop(shop.id, {currency: e.target.value as Shop['currency']})}
               className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
             >
               <option value="USD">USD (Dual with KHR)</option>
@@ -879,23 +969,23 @@ export const OwnerReportsAndLinkModule: React.FC<{
             </label>
             <div className="flex flex-col sm:flex-row items-center gap-4 rounded-xl bg-white p-3.5">
               <div className="h-28 w-24 shrink-0 overflow-hidden rounded-xl bg-[#f4f6ff] flex items-center justify-center">
-                {qrImageUrl ? (
-                  <img src={qrImageUrl} alt="Shop QR" className="h-full w-full object-contain" />
+                {safeQrPreview ? (
+                  <img src={safeQrPreview} alt="Shop QR" className="h-full w-full object-contain" />
                 ) : (
                   <QrCode className="h-8 w-8 text-[#8d95b5]" />
                 )}
               </div>
               <div className="flex-1 space-y-2 text-xs text-center sm:text-left">
                 <p className="text-[#7880a0]">
-                  Upload your ABA, Wing, ACLEDA, or Bakong KHQR image. Customers will scan this image during QR checkout and upload their receipt image.
+                  Upload your ABA, Wing, ACLEDA, or Bakong KHQR image (PNG, JPG, WebP · max 2MB). Customers will scan this image during QR checkout and upload their receipt image.
                 </p>
                 <div className="flex flex-wrap justify-center sm:justify-start gap-2">
                   <label className="soft-btn-primary inline-flex cursor-pointer items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold">
                     <Upload className="h-3.5 w-3.5" />
-                    {qrImageUrl ? 'Replace QR Image' : 'Upload QR Image'}
-                    <input type="file" accept="image/*" onChange={handleQrImageUpload} className="hidden" />
+                    {safeQrPreview ? 'Replace QR Image' : 'Upload QR Image'}
+                    <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handleQrImageUpload} className="hidden" />
                   </label>
-                  {qrImageUrl && (
+                  {safeQrPreview && (
                     <button
                       type="button"
                       onClick={() => setQrImageUrl('')}
@@ -913,13 +1003,100 @@ export const OwnerReportsAndLinkModule: React.FC<{
         <div className="flex items-center justify-between pt-2">
           <button
             type="button"
-            onClick={() => updateShop(shop.id, {status: shop.status === 'active' ? 'disabled' : 'active'})}
+            onClick={() => void updateShop(shop.id, {status: shop.status === 'active' ? 'disabled' : 'active'})}
             className="soft-btn-secondary rounded-full px-4 py-2 text-xs font-semibold"
           >
             {shop.status === 'active' ? 'Disable Storefront' : 'Enable Storefront'}
           </button>
           <button type="submit" className="soft-btn-primary rounded-full px-5 py-2.5 text-xs font-semibold">
             Save Changes
+          </button>
+        </div>
+      </form>
+
+      {/* Owner Access Passcode Security */}
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (newPass.trim().length < 6) {
+            pushToast('error', 'New passcode must be at least 6 characters.');
+            return;
+          }
+          if (newPass.trim() !== confirmNewPass.trim()) {
+            pushToast('error', 'New passcode confirmation does not match.');
+            return;
+          }
+          setPassUpdating(true);
+          const res = await changeOwnerPassword(currentPass.trim(), newPass.trim());
+          setPassUpdating(false);
+          if (!res.ok) {
+            pushToast('error', res.error || 'Could not update passcode.');
+            return;
+          }
+          setCurrentPass('');
+          setNewPass('');
+          setConfirmNewPass('');
+        }}
+        className="soft-card p-6 space-y-4 text-xs"
+      >
+        <div className="flex items-center gap-2.5">
+          <div className="soft-icon-tile p-2">
+            <KeyRound className="h-4 w-4 text-[#544ee8]" />
+          </div>
+          <div>
+            <h3 className="text-sm font-bold text-[#1e2547]">Owner Access Passcode</h3>
+            <p className="text-[#7880a0]">
+              Update the scrypt-encrypted passcode used to sign into this Shop Owner Dashboard.
+            </p>
+          </div>
+        </div>
+
+        {ownerRecoveryCode && (
+          <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-amber-900">
+            Active temporary recovery code: <code className="font-mono font-bold">{ownerRecoveryCode}</code> — paste it as your current passcode to replace it with your own memorable passcode.
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label className="block font-semibold text-[#4b5378]">Current Passcode</label>
+            <input
+              type="password"
+              value={currentPass}
+              onChange={(e) => setCurrentPass(e.target.value)}
+              required
+              className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm text-[#1e2547] focus:outline-none"
+            />
+          </div>
+          <div>
+            <label className="block font-semibold text-[#4b5378]">New Passcode (6+ chars)</label>
+            <input
+              type="password"
+              value={newPass}
+              onChange={(e) => setNewPass(e.target.value)}
+              required
+              className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm text-[#1e2547] focus:outline-none"
+            />
+          </div>
+          <div>
+            <label className="block font-semibold text-[#4b5378]">Confirm New</label>
+            <input
+              type="password"
+              value={confirmNewPass}
+              onChange={(e) => setConfirmNewPass(e.target.value)}
+              required
+              className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm text-[#1e2547] focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            disabled={passUpdating}
+            className="soft-btn-secondary rounded-full px-5 py-2 text-xs font-semibold disabled:opacity-50"
+          >
+            {passUpdating ? 'Updating...' : 'Update Access Passcode'}
           </button>
         </div>
       </form>
