@@ -1,5 +1,5 @@
 import React from 'react';
-import {ArrowRight, Bot, ShieldCheck, ShoppingBag, Store} from 'lucide-react';
+import {AlertTriangle, ArrowRight, Bot, ShieldCheck, ShoppingBag, Store} from 'lucide-react';
 import {LanguageToggle, SafeImage} from '../../components/common/UIPrimitives';
 import {PWAInstallButton} from '../../components/common/PWAInstallButton';
 import {useTranslation} from '../../i18n';
@@ -11,6 +11,8 @@ export const RoleHubView: React.FC = () => {
     shops,
     products,
     bootstrapLoading,
+    backendUnavailable,
+    refreshPublicBootstrap,
     setWorkspace,
     setActiveStoreSlug,
     shopTypes,
@@ -114,6 +116,27 @@ export const RoleHubView: React.FC = () => {
       </div>
 
       <main className="mx-auto max-w-7xl px-4 sm:px-6 py-6 sm:py-10 space-y-10 sm:space-y-12">
+        {backendUnavailable && (
+          <div className="rounded-2xl bg-amber-50 border border-amber-200 p-4 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 max-w-3xl">
+              <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold">Backend API Server Not Running on This URL (404 / 405)</p>
+                <p className="mt-0.5">
+                  តំណភ្ជាប់ Shared Preview នេះបើកតែ Static Frontend ប៉ុណ្ណោះ (គ្មាន Node/Express server)។ សូមបើកតាម Dev Preview ឬ Publish កម្មវិធីទៅ Cloud Run ដើម្បីឱ្យ Telegram Mini App និង <code className="font-mono">/api/*</code> ដំណើរការ 100%។
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void refreshPublicBootstrap()}
+              className="rounded-full bg-white px-3.5 py-1.5 font-semibold text-amber-900 shadow-xs hover:bg-amber-100"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
         <section className="max-w-3xl">
           <h1 className="text-2xl sm:text-4xl font-bold tracking-tight text-[#1e2547]">
             {t('hub.title')}

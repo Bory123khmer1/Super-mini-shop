@@ -76,6 +76,26 @@ const AppShell: React.FC = () => {
         setSharedOrderRef(null);
         setActiveStoreSlug(resolvedSlug);
         setWorkspace('storefront');
+        return;
+      }
+
+      // If opened inside Telegram Bot Mini App at root (without shop deep-link or hash route),
+      // jump straight to 1-choice Shop Type setup / auto-pulled owner shop view.
+      const tgApp = (
+        window as Window & {
+          Telegram?: {
+            WebApp?: {
+              initData?: string;
+              initDataUnsafe?: {
+                user?: {id?: number | string};
+              };
+            };
+          };
+        }
+      ).Telegram?.WebApp;
+      if (!hash && (tgApp?.initData || tgApp?.initDataUnsafe?.user?.id || searchParams.get('tgWebAppData'))) {
+        setSharedOrderRef(null);
+        setWorkspace('onboarding');
       }
     };
     syncFromLocation();
