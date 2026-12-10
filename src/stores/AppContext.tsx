@@ -459,15 +459,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
 
   const refreshPublicBootstrap = useCallback(async () => {
     try {
-      const res = await fetch('/api/public/bootstrap', {cache: 'no-store'});
-      const contentType = (res.headers.get('content-type') || '').toLowerCase();
-      if (!res.ok || !contentType.includes('application/json')) {
-        if (res.status === 404 || !contentType.includes('application/json')) {
-          setBackendUnavailable(true);
-        }
-        throw new Error(`Bootstrap failed (${res.status})`);
-      }
-      const data = (await res.json()) as {
+      type BootstrapPayload = {
         shopTypes: ShopTypeConfig[];
         plans: SubscriptionPlan[];
         shops: Shop[];
@@ -478,6 +470,42 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         banners: Banner[];
         systemSettings?: SystemSettings;
       };
+      let data: BootstrapPayload | null = null;
+      let lastStatus = 0;
+      let lastWasNonJson = false;
+
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+          const res = await fetch('/api/public/bootstrap', {cache: 'no-store'});
+          lastStatus = res.status;
+          const contentType = (res.headers.get('content-type') || '').toLowerCase();
+          lastWasNonJson = !contentType.includes('application/json');
+
+          if (res.ok && !lastWasNonJson) {
+            data = (await res.json()) as BootstrapPayload;
+            break;
+          }
+
+          // Transient warmup HTML or 405/502/503/504 during container cold-start / restart:
+          // wait briefly for /api/health before concluding the backend is absent.
+          if (attempt < 3) {
+            const healthy = await waitForBackendHealth(1800);
+            if (healthy) continue;
+          }
+        } catch {
+          if (attempt < 3) {
+            await waitForBackendHealth(1500);
+          }
+        }
+      }
+
+      if (!data) {
+        if (lastStatus === 404 || lastStatus === 405 || lastWasNonJson) {
+          setBackendUnavailable(true);
+        }
+        throw new Error(`Bootstrap failed (${lastStatus || 'network'})`);
+      }
+
       setBackendUnavailable(false);
       setShopTypes(data.shopTypes || []);
       setPlans(data.plans || []);
@@ -510,6 +538,37 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   useEffect(() => {
     void refreshPublicBootstrap();
   }, [refreshPublicBootstrap]);
+
+  // Auto-recover if the backend was momentarily warming up or restarting
+  useEffect(() => {
+    if (!backendUnavailable || !isOnline) return;
+    let active = true;
+    let checks = 0;
+    const timer = setInterval(async () => {
+      if (!active) return;
+      checks += 1;
+      try {
+        const res = await fetch('/api/health', {cache: 'no-store'});
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (res.ok && ct.includes('application/json')) {
+          const parsed = (await res.json()) as {ok?: boolean};
+          if (parsed.ok && active) {
+            void refreshPublicBootstrap();
+            return;
+          }
+        }
+      } catch {
+        // Still unavailable
+      }
+      if (checks >= 8) {
+        clearInterval(timer);
+      }
+    }, 4000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [backendUnavailable, isOnline, refreshPublicBootstrap]);
 
   // Hydrate IndexedDB drafts/cart/outbox when scopeKey changes
   useEffect(() => {

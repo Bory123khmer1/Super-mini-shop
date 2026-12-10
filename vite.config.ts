@@ -46,30 +46,33 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,webp,woff,woff2}'],
+          cleanupOutdatedCaches: true,
+          skipWaiting: true,
+          clientsClaim: true,
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
             {
-              urlPattern: /^\/api\/.*/i,
+              urlPattern: /\/api\//i,
               handler: 'NetworkOnly',
               method: 'GET',
             },
             {
-              urlPattern: /^\/api\/.*/i,
+              urlPattern: /\/api\//i,
               handler: 'NetworkOnly',
               method: 'POST',
             },
             {
-              urlPattern: /^\/api\/.*/i,
+              urlPattern: /\/api\//i,
               handler: 'NetworkOnly',
               method: 'PATCH',
             },
             {
-              urlPattern: /^\/api\/.*/i,
+              urlPattern: /\/api\//i,
               handler: 'NetworkOnly',
               method: 'PUT',
             },
             {
-              urlPattern: /^\/api\/.*/i,
+              urlPattern: /\/api\//i,
               handler: 'NetworkOnly',
               method: 'DELETE',
             },

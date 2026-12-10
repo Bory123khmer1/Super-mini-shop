@@ -2770,8 +2770,11 @@ async function startServer() {
     res.status(500).send('Internal server error.');
   });
 
+  const distDir = path.resolve(process.cwd(), 'dist');
   const isProd =
-    process.env.NODE_ENV === 'production' || process.env.npm_lifecycle_event === 'start';
+    process.env.NODE_ENV === 'production' ||
+    process.env.npm_lifecycle_event === 'start' ||
+    (process.env.npm_lifecycle_event !== 'dev' && fs.existsSync(path.join(distDir, 'index.html')));
 
   if (!isProd) {
     const {createServer: createViteServer} = await import('vite');
@@ -2788,7 +2791,6 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distDir)) {
       app.use(express.static(distDir));
       app.get('*', (_req, res) => {
