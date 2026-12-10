@@ -26,6 +26,7 @@ import {
   buildCustomerPaymentMessage,
   createAutoShopRecord,
   db,
+  enforceSubscriptionExpiries,
   hashSecretScrypt,
   initDatabase,
   persistDb,
@@ -33,6 +34,7 @@ import {
   safeEqualStrings,
   sanitizeExternalUrl,
   sanitizeImageValue,
+  sanitizePublicSystemSettings,
   slugify,
 } from './server/store.ts';
 
@@ -236,8 +238,63 @@ function generateRecoveryPasscode(): string {
   return `SMS-${bytes.slice(0, 4)}-${bytes.slice(4, 8)}-${bytes.slice(8, 12)}`;
 }
 
+async function sendTelegramBotAlert(params: {
+  chatId: string;
+  text: string;
+  photoDataUrl?: string;
+}): Promise<boolean> {
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const chatId = params.chatId.trim();
+  if (!botToken || !chatId) {
+    return false;
+  }
+
+  try {
+    // If a raster base64 receipt image was attached, send it via sendPhoto so Super Admin sees the receipt right in Telegram
+    const imgMatch = params.photoDataUrl?.match(/^data:image\/(png|jpeg|jpg|webp);base64,([a-z0-9+/=\s]+)$/i);
+    if (imgMatch) {
+      const ext = imgMatch[1].toLowerCase() === 'jpeg' ? 'jpg' : imgMatch[1].toLowerCase();
+      const mime = `image/${ext === 'jpg' ? 'jpeg' : ext}`;
+      const buffer = Buffer.from(imgMatch[2].replace(/\s+/g, ''), 'base64');
+      const form = new FormData();
+      form.append('chat_id', chatId);
+      form.append('caption', params.text.slice(0, 1000));
+      form.append('photo', new Blob([buffer], {type: mime}), `receipt.${ext}`);
+
+      const photoRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendPhoto`, {
+        method: 'POST',
+        body: form,
+      });
+      if (photoRes.ok) {
+        return true;
+      }
+    }
+
+    const msgRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: params.text.slice(0, 4000),
+      }),
+    });
+    return msgRes.ok;
+  } catch (err) {
+    console.warn('Telegram Bot notification failed:', err instanceof Error ? err.message : 'Unknown error');
+    return false;
+  }
+}
+
 async function startServer() {
   await initDatabase();
+
+  // Periodically check and auto-close shops whose 14-day trial or subscription has ended
+  const expiryTimer = setInterval(() => {
+    if (enforceSubscriptionExpiries()) {
+      void persistDb(['subscriptions', 'shops', 'notifications', 'adminLogs']);
+    }
+  }, 60_000);
+  expiryTimer.unref();
 
   const app = express();
   const httpServer = http.createServer(app);
@@ -260,7 +317,28 @@ async function startServer() {
     res.json({ok: true});
   });
 
-  app.get('/api/public/bootstrap', (_req, res) => {
+  app.get('/api/public/shops/:slug/status', async (req, res) => {
+    if (enforceSubscriptionExpiries()) {
+      await persistDb(['subscriptions', 'shops', 'notifications', 'adminLogs']);
+    }
+    const slug = String(req.params.slug || '').trim().toLowerCase();
+    const shop = db.shops.find((s) => s.slug.toLowerCase() === slug);
+    if (!shop) {
+      res.status(404).json({exists: false});
+      return;
+    }
+    res.json({
+      exists: true,
+      status: shop.status,
+      disabledReason: shop.disabledReason || null,
+      name: shop.name,
+    });
+  });
+
+  app.get('/api/public/bootstrap', async (_req, res) => {
+    if (enforceSubscriptionExpiries()) {
+      await persistDb(['subscriptions', 'shops', 'notifications', 'adminLogs']);
+    }
     const activeShops = db.shops.filter((s) => s.status === 'active').map(sanitizePublicShop);
     const activeShopIds = new Set(activeShops.map((s) => s.id));
 
@@ -273,7 +351,7 @@ async function startServer() {
       shippingMethods: db.shippingMethods.filter((m) => m.active && activeShopIds.has(m.shopId)),
       deliveryZones: db.deliveryZones.filter((z) => z.active && activeShopIds.has(z.shopId)),
       banners: db.banners.filter((b) => b.active && activeShopIds.has(b.shopId)),
-      systemSettings: db.systemSettings,
+      systemSettings: sanitizePublicSystemSettings(db.systemSettings),
     });
   });
 
@@ -355,9 +433,13 @@ async function startServer() {
       return;
     }
 
+    if (enforceSubscriptionExpiries()) {
+      await persistDb(['subscriptions', 'shops', 'notifications', 'adminLogs']);
+    }
+
     const shop = db.shops.find((s) => s.id === shopId && s.status === 'active');
     if (!shop) {
-      res.status(404).json({error: 'Active shop not found.'});
+      res.status(404).json({error: 'This shop is currently closed or unavailable.'});
       return;
     }
 
@@ -1112,14 +1194,16 @@ async function startServer() {
       createdAt: now,
     };
 
+    const trialDays = Math.max(1, Number(db.systemSettings.freeTrialDays) || 14);
     db.shops.push(newShop);
     db.subscriptions.push({
       id: subId,
       shopId,
       planId: 'plan-free',
       status: 'active',
+      isTrial: true,
       startsAt: now,
-      endsAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
+      endsAt: new Date(Date.now() + trialDays * 24 * 60 * 60 * 1000).toISOString(),
     });
     db.shippingMethods.push(
       {
@@ -1276,7 +1360,10 @@ async function startServer() {
   // =========================================================================
   // 3. PROTECTED SHOP OWNER WORKSPACE ENDPOINTS (STRICT TENANT ISOLATION)
   // =========================================================================
-  app.get('/api/owner/workspace', requireShopOwnerBearer, (req, res) => {
+  app.get('/api/owner/workspace', requireShopOwnerBearer, async (req, res) => {
+    if (enforceSubscriptionExpiries()) {
+      await persistDb(['subscriptions', 'shops', 'notifications', 'adminLogs']);
+    }
     const session = (req as Request & {ownerSession?: AuthTokenPayload}).ownerSession!;
     const profile = db.profiles.find((p) => p.id === session.sub);
     const shop = db.shops.find((s) => s.id === session.shopId && s.ownerId === session.sub);
@@ -1907,10 +1994,15 @@ async function startServer() {
   app.post('/api/owner/subscription-payments', requireShopOwnerBearer, async (req, res) => {
     const session = (req as Request & {ownerSession?: AuthTokenPayload}).ownerSession!;
     const shop = db.shops.find((s) => s.id === session.shopId);
+    const profile = db.profiles.find((p) => p.id === session.sub);
     const planId = typeof req.body?.planId === 'string' ? req.body.planId.trim() : '';
     const plan = db.plans.find((p) => p.id === planId && p.active);
     if (!shop || !plan) {
       res.status(400).json({error: 'Valid subscription plan is required.'});
+      return;
+    }
+    if (plan.priceMonthly <= 0) {
+      res.status(400).json({error: 'Please select a paid subscription plan to renew or upgrade.'});
       return;
     }
 
@@ -1918,26 +2010,114 @@ async function startServer() {
       allowAssetPath: false,
       allowExistingSvg: false,
     });
-    if (plan.priceMonthly > 0 && !receiptPreview) {
+    if (!receiptPreview) {
       res.status(400).json({error: 'Please upload a valid PNG, JPG, or WebP payment receipt image (max 2MB).'});
       return;
     }
 
-    const sub = db.subscriptions.find((s) => s.shopId === shop.id);
+    const transferNote =
+      typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 240) : '';
+
+    let sub = db.subscriptions.find((s) => s.shopId === shop.id);
+    if (!sub) {
+      const now = new Date().toISOString();
+      sub = {
+        id: `sub-${shop.id}`,
+        shopId: shop.id,
+        planId: 'plan-free',
+        status: 'pending_payment',
+        isTrial: false,
+        startsAt: now,
+        endsAt: now,
+      };
+      db.subscriptions.push(sub);
+    } else if (sub.status === 'expired') {
+      sub.status = 'pending_payment';
+    }
+
+    const submittedAt = new Date().toISOString();
+    const rate = db.systemSettings.defaultExchangeRate || 4100;
+    const khrAmount = Math.round(plan.priceMonthly * rate).toLocaleString('en-US');
+    const originHeader = `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
+    const adminConsoleUrl = `${originHeader}/#/admin`;
+
+    const botMessage = [
+      `💳 ការបង់ប្រាក់គម្រោងសេវាថ្មី (New Subscription Receipt)`,
+      `━━━━━━━━━━━━━━━━━━`,
+      `🏪 ហាង / Shop: ${shop.name.km} (${shop.name.en})`,
+      `🔗 Slug: /shop/${shop.slug}`,
+      `👤 ម្ចាស់ហាង / Owner: ${profile ? `${profile.firstName} (@${profile.username})` : session.actorName}`,
+      `📞 ទូរស័ព្ទ / Phone: ${shop.phone || '—'}`,
+      `📦 គម្រោង / Plan: ${plan.name.km} (${plan.name.en})`,
+      `💰 ទឹកប្រាក់ / Amount: $${plan.priceMonthly.toFixed(2)} (${khrAmount} ៛)`,
+      transferNote ? `📝 កំណត់ចំណាំ / Note: ${transferNote}` : '',
+      `📌 ស្ថានភាពហាង / Shop Status: ${shop.status === 'active' ? 'Open' : 'Auto-Closed (Waiting Approval)'}`,
+      `👉 ពិនិត្យ និងអនុម័ត / Review in Super Admin:`,
+      adminConsoleUrl,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const targetAdminChatId =
+      (db.systemSettings.superAdminTelegramChatId || '').trim() ||
+      (process.env.SUPER_ADMIN_TELEGRAM_CHAT_ID || '').trim();
+
+    const telegramNotified = targetAdminChatId
+      ? await sendTelegramBotAlert({
+          chatId: targetAdminChatId,
+          text: botMessage,
+          photoDataUrl: receiptPreview,
+        })
+      : false;
+
     const pp: PlatformPayment = {
       id: `pp-${Date.now()}`,
       shopId: shop.id,
       shopName: shop.name.en,
-      subscriptionId: sub?.id || `sub-${shop.id}`,
+      subscriptionId: sub.id,
+      planId: plan.id,
       planName: `${plan.name.en} ($${plan.priceMonthly}/mo)`,
       amount: plan.priceMonthly,
       status: 'Pending Verification',
-      receiptPreview: receiptPreview || 'FREE_PLAN_REQUEST',
-      submittedAt: new Date().toISOString(),
+      receiptPreview,
+      note: transferNote || undefined,
+      submittedAt,
+      telegramNotified,
     };
     db.platformPayments.unshift(pp);
+
+    appendAdminAudit({
+      actorName: session.actorName,
+      action: 'SUBSCRIPTION_RECEIPT_SUBMITTED',
+      targetType: 'platform_payment',
+      targetId: pp.id,
+      details: `${shop.name.en} submitted $${plan.priceMonthly.toFixed(2)} receipt for ${plan.name.en}${telegramNotified ? ' (Super Admin Telegram Bot notified)' : ''}`,
+      severity: 'info',
+    });
+
     await persistDb();
-    res.status(201).json({ok: true, payment: pp});
+
+    const cleanAdminHandle = (
+      db.systemSettings.superAdminTelegramHandle ||
+      db.systemSettings.botUsername ||
+      ''
+    )
+      .trim()
+      .replace(/^https?:\/\/t\.me\//i, '')
+      .replace(/^@/, '')
+      .replace(/[^a-zA-Z0-9_]/g, '');
+
+    const telegramFallbackUrl = cleanAdminHandle
+      ? `https://t.me/${encodeURIComponent(cleanAdminHandle)}?text=${encodeURIComponent(botMessage)}`
+      : undefined;
+
+    res.status(201).json({
+      ok: true,
+      payment: pp,
+      subscription: sub,
+      telegramNotified,
+      telegramFallbackUrl,
+    });
   });
 
   app.post('/api/owner/tickets', requireShopOwnerBearer, async (req, res) => {
@@ -2180,7 +2360,10 @@ async function startServer() {
     res.status(201).json({ok: true, entry});
   });
 
-  app.get('/api/admin/console-data', requireSuperAdminBearer, (_req, res) => {
+  app.get('/api/admin/console-data', requireSuperAdminBearer, async (_req, res) => {
+    if (enforceSubscriptionExpiries()) {
+      await persistDb(['subscriptions', 'shops', 'notifications', 'adminLogs']);
+    }
     res.json({
       profiles: db.profiles.filter((p) => p.role === 'super_admin' || p.role === 'shop_owner'),
       shops: db.shops.map(sanitizePublicShop),
@@ -2323,18 +2506,87 @@ async function startServer() {
     target.status = decision;
     target.reviewedBy = session.actorName;
     target.reviewedAt = now;
-    target.note = note || undefined;
+    if (note) {
+      target.note = note;
+    }
+
+    const shop = db.shops.find((s) => s.id === target.shopId);
+    const ownerProfile = shop ? db.profiles.find((p) => p.id === shop.ownerId) : undefined;
+    const sub = db.subscriptions.find((s) => s.shopId === target.shopId);
 
     if (decision === 'Paid') {
-      const matchedPlan = db.plans.find((pl) => target.planName.includes(pl.name.en));
-      if (matchedPlan) {
-        const sub = db.subscriptions.find((s) => s.shopId === target.shopId);
-        if (sub) {
-          sub.planId = matchedPlan.id;
-          sub.status = 'active';
-          sub.startsAt = now;
-          sub.endsAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
+      const matchedPlan =
+        (target.planId ? db.plans.find((pl) => pl.id === target.planId) : undefined) ||
+        db.plans.find((pl) => target.planName.includes(pl.name.en)) ||
+        db.plans.find((pl) => pl.code === 'pro');
+
+      if (sub && matchedPlan) {
+        const currentEndMs = new Date(sub.endsAt).getTime();
+        const baseMs =
+          !sub.isTrial && sub.status === 'active' && currentEndMs > Date.now()
+            ? currentEndMs
+            : Date.now();
+        sub.planId = matchedPlan.id;
+        sub.status = 'active';
+        sub.isTrial = false;
+        sub.startsAt = now;
+        sub.endsAt = new Date(baseMs + 30 * 86_400_000).toISOString();
+      }
+
+      // Automatically reopen the shop if it was auto-closed due to expired subscription
+      if (shop && (shop.status === 'disabled' || shop.disabledReason === 'subscription_expired')) {
+        shop.status = 'active';
+        shop.disabledReason = undefined;
+      }
+
+      if (shop) {
+        db.notifications.unshift({
+          id: `notif-sub-ok-${Date.now()}`,
+          shopId: shop.id,
+          channel: 'in_app',
+          type: 'payment_approved',
+          title: {
+            km: 'ការបង់ប្រាក់គម្រោងសេវាត្រូវបានអនុម័ត · ហាងដំណើរការវិញហើយ',
+            en: 'Subscription Approved · Shop Is Live!',
+          },
+          message: {
+            km: `គម្រោង ${target.planName} ត្រូវបានបើកដំណើរការ ៣០ ថ្ងៃ។ ហាងរបស់អ្នកអាចទទួលការបញ្ជាទិញបានធម្មតា។`,
+            en: `Your ${target.planName} plan is active for 30 days and your storefront is live.`,
+          },
+          read: false,
+          eventKey: `sub_paid:${target.id}`,
+          createdAt: now,
+        });
+
+        if (ownerProfile?.telegramUserId) {
+          void sendTelegramBotAlert({
+            chatId: ownerProfile.telegramUserId,
+            text: `✅ គម្រោងសេវាត្រូវបានអនុម័ត!\n🏪 ${shop.name.km} (${shop.name.en})\n📦 ${target.planName}\nហាងរបស់អ្នកកំពុងបើកដំណើរការវិញសម្រាប់រយៈពេល ៣០ ថ្ងៃ។`,
+          });
         }
+      }
+    } else if (decision === 'Rejected') {
+      if (sub && new Date(sub.endsAt).getTime() <= Date.now()) {
+        sub.status = 'expired';
+      }
+      if (shop) {
+        db.notifications.unshift({
+          id: `notif-sub-rej-${Date.now()}`,
+          shopId: shop.id,
+          channel: 'in_app',
+          type: 'payment_rejected',
+          title: {
+            km: 'វិក្កយបត្រគម្រោងសេវាត្រូវបានបដិសេធ',
+            en: 'Subscription Receipt Rejected',
+          },
+          message: {
+            km: note || 'សូមពិនិត្យ និងផ្ទុកឡើងវិក្កយបត្របង់ប្រាក់ត្រឹមត្រូវម្តងទៀត។',
+            en: note || 'Please verify your transfer and upload a valid payment receipt again.',
+          },
+          read: false,
+          eventKey: `sub_rej:${target.id}`,
+          createdAt: now,
+        });
       }
     }
 
@@ -2343,11 +2595,88 @@ async function startServer() {
       action: decision === 'Paid' ? 'APPROVE_PLATFORM_PAYMENT' : 'REJECT_PLATFORM_PAYMENT',
       targetType: 'platform_payment',
       targetId: target.id,
-      details: `${decision} $${target.amount.toFixed(2)} for ${target.shopName}${note ? ` (${note})` : ''}`,
+      details: `${decision} $${target.amount.toFixed(2)} for ${target.shopName}${decision === 'Paid' ? ' (subscription +30d, shop active)' : ''}${note ? ` (${note})` : ''}`,
       severity: decision === 'Paid' ? 'info' : 'warning',
     });
     await persistDb();
-    res.json({ok: true, payment: target, subscriptions: db.subscriptions, auditEntry});
+    res.json({
+      ok: true,
+      payment: target,
+      subscriptions: db.subscriptions,
+      shops: db.shops.map(sanitizePublicShop),
+      auditEntry,
+    });
+  });
+
+  app.post('/api/admin/subscriptions/:shopId/manage', requireSuperAdminBearer, async (req, res) => {
+    const session = (req as Request & {adminSession?: AuthTokenPayload}).adminSession!;
+    const shop = db.shops.find((s) => s.id === req.params.shopId);
+    const sub = db.subscriptions.find((s) => s.shopId === req.params.shopId);
+    if (!shop || !sub) {
+      res.status(404).json({error: 'Shop subscription not found.'});
+      return;
+    }
+
+    const action = req.body?.action;
+    const now = new Date().toISOString();
+
+    if (action === 'expire_now') {
+      sub.endsAt = new Date(Date.now() - 60_000).toISOString();
+      sub.status = 'expired';
+      shop.status = 'disabled';
+      shop.disabledReason = 'subscription_expired';
+
+      const auditEntry = appendAdminAudit({
+        actorName: session.actorName,
+        action: 'EXPIRE_SUBSCRIPTION_NOW',
+        targetType: 'subscription',
+        targetId: sub.id,
+        details: `Expired subscription and auto-closed shop "${shop.name.en}" (/${shop.slug})`,
+        severity: 'warning',
+      });
+      await persistDb();
+      res.json({
+        ok: true,
+        subscriptions: db.subscriptions,
+        shops: db.shops.map(sanitizePublicShop),
+        auditEntry,
+      });
+      return;
+    }
+
+    if (action === 'activate_30d') {
+      const planId = typeof req.body?.planId === 'string' ? req.body.planId.trim() : '';
+      const targetPlan =
+        db.plans.find((p) => p.id === planId) ||
+        db.plans.find((p) => p.code === 'pro') ||
+        db.plans[0];
+      if (targetPlan) sub.planId = targetPlan.id;
+      sub.status = 'active';
+      sub.isTrial = false;
+      sub.startsAt = now;
+      sub.endsAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
+      shop.status = 'active';
+      shop.disabledReason = undefined;
+
+      const auditEntry = appendAdminAudit({
+        actorName: session.actorName,
+        action: 'ACTIVATE_SUBSCRIPTION_30D',
+        targetType: 'subscription',
+        targetId: sub.id,
+        details: `Activated 30-day subscription and reopened shop "${shop.name.en}" (/${shop.slug})`,
+        severity: 'info',
+      });
+      await persistDb();
+      res.json({
+        ok: true,
+        subscriptions: db.subscriptions,
+        shops: db.shops.map(sanitizePublicShop),
+        auditEntry,
+      });
+      return;
+    }
+
+    res.status(400).json({error: 'Unsupported subscription management action.'});
   });
 
   app.post('/api/admin/tickets/:id/resolve', requireSuperAdminBearer, async (req, res) => {
@@ -2388,13 +2717,39 @@ async function startServer() {
     if (typeof body.rateLimitPerMin === 'number' && body.rateLimitPerMin >= 5) {
       db.systemSettings.rateLimitPerMin = Math.min(200, Math.round(body.rateLimitPerMin));
     }
+    if (typeof body.freeTrialDays === 'number' && body.freeTrialDays >= 1 && body.freeTrialDays <= 90) {
+      db.systemSettings.freeTrialDays = Math.round(body.freeTrialDays);
+    }
+    if (typeof body.platformQrBankName === 'string') {
+      db.systemSettings.platformQrBankName = body.platformQrBankName.trim().slice(0, 80);
+    }
+    if (typeof body.platformQrAccountName === 'string') {
+      db.systemSettings.platformQrAccountName = body.platformQrAccountName.trim().slice(0, 80);
+    }
+    if (typeof body.platformQrAccountNumber === 'string') {
+      db.systemSettings.platformQrAccountNumber = body.platformQrAccountNumber.trim().slice(0, 60);
+    }
+    if ('platformQrImageUrl' in body) {
+      db.systemSettings.platformQrImageUrl = body.platformQrImageUrl
+        ? sanitizeImageValue(body.platformQrImageUrl, {allowAssetPath: true, allowExistingSvg: true})
+        : undefined;
+    }
+    if (typeof body.superAdminTelegramChatId === 'string') {
+      db.systemSettings.superAdminTelegramChatId = body.superAdminTelegramChatId
+        .trim()
+        .replace(/[^0-9-]/g, '')
+        .slice(0, 40);
+    }
+    if (typeof body.superAdminTelegramHandle === 'string') {
+      db.systemSettings.superAdminTelegramHandle = body.superAdminTelegramHandle.trim().slice(0, 80);
+    }
 
     const auditEntry = appendAdminAudit({
       actorName: session.actorName,
       action: 'UPDATE_SYSTEM_SETTINGS',
       targetType: 'system_settings',
       targetId: 'global',
-      details: `Updated bot=${db.systemSettings.botUsername}, rate=${db.systemSettings.defaultExchangeRate}, trackLimit=${db.systemSettings.rateLimitPerMin}/min`,
+      details: `Updated platform settings (bot=${db.systemSettings.botUsername}, trial=${db.systemSettings.freeTrialDays || 14}d, rate=${db.systemSettings.defaultExchangeRate})`,
       severity: 'critical',
     });
     await persistDb();

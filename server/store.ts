@@ -296,6 +296,104 @@ export async function initDatabase(): Promise<void> {
     Object.assign(db, loadDatabase());
     supabaseBackendActive = false;
   }
+
+  // Ensure platform QR & trial defaults exist on upgraded records
+  if (!db.systemSettings.freeTrialDays) {
+    db.systemSettings.freeTrialDays = 14;
+  }
+  if (!db.systemSettings.platformQrImageUrl) {
+    db.systemSettings.platformQrImageUrl = defaults.systemSettings.platformQrImageUrl;
+  }
+  if (!db.systemSettings.platformQrBankName) {
+    db.systemSettings.platformQrBankName = defaults.systemSettings.platformQrBankName;
+  }
+  if (!db.systemSettings.platformQrAccountName) {
+    db.systemSettings.platformQrAccountName = defaults.systemSettings.platformQrAccountName;
+  }
+
+  if (enforceSubscriptionExpiries()) {
+    await persistDb(['subscriptions', 'shops', 'notifications', 'adminLogs']);
+  }
+}
+
+export function sanitizePublicSystemSettings(settings: SystemSettings): SystemSettings {
+  return {
+    botUsername: settings.botUsername,
+    defaultExchangeRate: settings.defaultExchangeRate,
+    rateLimitPerMin: settings.rateLimitPerMin,
+    freeTrialDays: settings.freeTrialDays || 14,
+    platformQrBankName: settings.platformQrBankName || 'ABA Bank / Bakong KHQR',
+    platformQrAccountName: settings.platformQrAccountName || 'SUPER MINI SHOP PLATFORM',
+    platformQrAccountNumber: settings.platformQrAccountNumber || '',
+    platformQrImageUrl: sanitizeImageValue(settings.platformQrImageUrl, {
+      allowAssetPath: true,
+      allowExistingSvg: true,
+    }),
+    superAdminTelegramHandle: settings.superAdminTelegramHandle || settings.botUsername,
+  };
+}
+
+/**
+ * Authoritative subscription lifecycle enforcement:
+ * Automatically expires subscriptions past endsAt and auto-closes their shop
+ * until a paid subscription is approved by Super Admin.
+ */
+export function enforceSubscriptionExpiries(): boolean {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  let changed = false;
+
+  for (const sub of db.subscriptions) {
+    const endsMs = new Date(sub.endsAt).getTime();
+    if (!Number.isFinite(endsMs)) continue;
+
+    if (endsMs <= nowMs) {
+      const shop = db.shops.find((s) => s.id === sub.shopId);
+
+      if (sub.status === 'active') {
+        sub.status = 'expired';
+        changed = true;
+      }
+
+      if (shop && shop.status === 'active') {
+        shop.status = 'disabled';
+        shop.disabledReason = 'subscription_expired';
+        changed = true;
+
+        const eventKey = `sub_expired:${sub.id}:${sub.endsAt}`;
+        if (!db.notifications.some((n) => n.eventKey === eventKey)) {
+          db.notifications.unshift({
+            id: `notif-exp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            shopId: shop.id,
+            channel: 'in_app',
+            type: 'subscription_expiring',
+            title: {
+              km: 'គម្រោងសេវាបានផុតកំណត់ · ហាងត្រូវបានបិទដោយស្វ័យប្រវត្តិ',
+              en: 'Subscription Expired · Shop Auto-Closed',
+            },
+            message: {
+              km: 'សូមស្កេន QR បង់ប្រាក់ និងផ្ទុកឡើងវិក្កយបត្រនៅផ្ទាំងគម្រោងសេវា ដើម្បីបើកដំណើរការហាងឡើងវិញ។',
+              en: 'Scan the platform QR and upload your payment receipt in Subscription to reopen your shop.',
+            },
+            read: false,
+            eventKey,
+            createdAt: nowIso,
+          });
+        }
+
+        appendAdminAudit({
+          actorName: 'System Scheduler',
+          action: 'SHOP_AUTO_CLOSED_EXPIRED',
+          targetType: 'shop',
+          targetId: shop.id,
+          details: `Auto-closed shop "${shop.name.en}" (/${shop.slug}) because ${sub.isTrial ? '14-day free trial' : 'subscription'} ended at ${sub.endsAt}`,
+          severity: 'warning',
+        });
+      }
+    }
+  }
+
+  return changed;
 }
 
 export function persistDb(changedKeys?: readonly StateCollectionKey[]): Promise<void> {
@@ -421,13 +519,15 @@ export function createAutoShopRecord(params: {
     createdAt: now,
   };
 
+  const trialDays = Math.max(1, Number(db.systemSettings.freeTrialDays) || 14);
   const newSub: Subscription = {
     id: subId,
     shopId,
     planId: 'plan-free',
     status: 'active',
+    isTrial: true,
     startsAt: now,
-    endsAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
+    endsAt: new Date(Date.now() + trialDays * 24 * 60 * 60 * 1000).toISOString(),
   };
 
   db.shops.push(newShop);

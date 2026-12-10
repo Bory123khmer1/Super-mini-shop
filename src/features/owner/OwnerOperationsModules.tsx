@@ -1,5 +1,8 @@
 import React, {useEffect, useMemo, useState} from 'react';
 import {
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
   Copy,
   Download,
   ExternalLink,
@@ -9,7 +12,9 @@ import {
   QrCode,
   Send,
   Share2,
+  ShieldCheck,
   Smartphone,
+  Sparkles,
   Store,
   Trash2,
   Upload,
@@ -419,7 +424,8 @@ export const OwnerReportsAndLinkModule: React.FC<{
     setWorkspace,
     pushToast,
   } = useApp();
-  const {pick, formatDualPrice, formatDate} = useTranslation();
+  const {locale, pick, formatDualPrice, formatDate} = useTranslation();
+  const isKm = locale === 'km';
 
   const [shopTypeSlug, setShopTypeSlug] = useState<ShopTypeSlug>(shop.shopTypeSlug);
   const [nameKm, setNameKm] = useState(shop.name.km);
@@ -450,9 +456,18 @@ export const OwnerReportsAndLinkModule: React.FC<{
   const [ticketMsg, setTicketMsg] = useState('');
 
   // Subscription upgrade receipt state
+  const [selectedPlanId, setSelectedPlanId] = useState<string>(
+    () => plans.find((p) => p.priceMonthly > 0)?.id || plans[0]?.id || 'plan-pro',
+  );
   const [subReceiptData, setSubReceiptData] = useState('');
   const [subReceiptFileName, setSubReceiptFileName] = useState('');
+  const [subTransferNote, setSubTransferNote] = useState('');
   const [submittingSub, setSubmittingSub] = useState(false);
+  const [lastSubResult, setLastSubResult] = useState<{
+    telegramNotified?: boolean;
+    telegramFallbackUrl?: string;
+    planName?: string;
+  } | null>(null);
 
   // Owner Passcode Rotation state
   const [currentPass, setCurrentPass] = useState('');
@@ -970,118 +985,440 @@ export const OwnerReportsAndLinkModule: React.FC<{
   if (section === 'subscription') {
     const sub = subscriptions.find((s) => s.shopId === shop.id);
     const currentPlan = plans.find((p) => p.id === sub?.planId) || plans[0];
+    const paidPlans = plans.filter((p) => p.priceMonthly > 0);
+    const activeSelectedPlan =
+      paidPlans.find((p) => p.id === selectedPlanId) || paidPlans[0] || currentPlan;
     const history = platformPayments.filter((pp) => pp.shopId === shop.id);
     const safeSubReceipt = sanitizeSafeImageSrc(subReceiptData);
+    const safePlatformQr = sanitizeSafeImageSrc(systemSettings.platformQrImageUrl);
+    const endsMs = sub ? Date.parse(sub.endsAt) : NaN;
+    const daysLeft = Number.isFinite(endsMs)
+      ? Math.max(0, Math.ceil((endsMs - Date.now()) / 86_400_000))
+      : 0;
+    const isExpired =
+      shop.disabledReason === 'subscription_expired' ||
+      sub?.status === 'expired' ||
+      (Number.isFinite(endsMs) && endsMs <= Date.now());
+    const isShopClosed = shop.status !== 'active';
+    const isTrial = Boolean(sub?.isTrial || currentPlan?.priceMonthly === 0);
+    const trialDays = systemSettings.freeTrialDays || 14;
+    const selectedPlanDual = activeSelectedPlan
+      ? formatDualPrice(activeSelectedPlan.priceMonthly, 'USD', systemSettings.defaultExchangeRate || shop.exchangeRate)
+      : {primary: '$0.00', secondary: '0 ៛'};
+    const fallbackTgHref = sanitizeSafeHref(lastSubResult?.telegramFallbackUrl);
+
     return (
       <div className="space-y-6">
-        <div>
-          <h2 className="text-xl font-bold text-[#1e2547]">Platform Subscription</h2>
-          <p className="text-xs text-[#7880a0]">
-            Current Plan: <strong className="text-[#1e2547]">{currentPlan ? pick(currentPlan.name) : '—'}</strong> · Status: {sub?.status} · Ends {sub ? formatDate(sub.endsAt) : '—'}
-          </p>
-        </div>
-
-        {/* Receipt uploader for paid plan upgrades */}
-        <div className="soft-card p-5 space-y-3 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <div className="text-sm font-bold text-[#1e2547]">Upload Subscription Payment Receipt</div>
-              <p className="text-[#7880a0]">
-                Required before submitting a paid plan upgrade for Super Admin verification (PNG, JPG, or WebP · max 2MB).
+        {/* Header & Shop Auto-Close / 14-Day Trial Status */}
+        <div className="soft-card p-5 sm:p-6 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-xl font-extrabold text-[#1e2547]">
+                  {isKm ? 'គម្រោងសេវា & បង់ប្រាក់ទៅ Super Admin' : 'Platform Subscription & QR Payment'}
+                </h2>
+                <StatusLabel
+                  tone={isShopClosed ? 'red' : isTrial ? 'amber' : 'emerald'}
+                  label={
+                    isShopClosed
+                      ? isKm
+                        ? 'ហាងបានបិទដោយស្វ័យប្រវត្តិ'
+                        : 'Auto-Closed'
+                      : isTrial
+                        ? isKm
+                          ? `សាកល្បងឥតគិតថ្លៃ ${trialDays} ថ្ងៃ`
+                          : `${trialDays}-Day Free Trial`
+                        : isKm
+                          ? 'កំពុងដំណើរការ'
+                          : 'Active Paid Plan'
+                  }
+                />
+              </div>
+              <p className="text-xs text-[#6c7496]">
+                {isKm
+                  ? `គណនីហាងថ្មីទទួលបានសាកល្បងឥតគិតថ្លៃ ${trialDays} ថ្ងៃ។ ពេលគម្រោងសេវាផុតកំណត់ ហាងនឹងត្រូវបិទដោយស្វ័យប្រវត្តិ ហើយបើកដំណើរការវិញភ្លាមៗពេល Super Admin អនុម័តការបង់ប្រាក់។`
+                  : `New shops receive a ${trialDays}-day free trial. When your trial or plan expires, your storefront auto-closes and reopens immediately once Super Admin approves your payment.`}
               </p>
             </div>
-            <label className="soft-btn-secondary inline-flex cursor-pointer items-center gap-1.5 rounded-full px-4 py-2 font-semibold">
-              <Upload className="h-3.5 w-3.5" />
-              {safeSubReceipt ? 'Replace Receipt Image' : 'Choose Receipt Image'}
-              <input
-                type="file"
-                accept="image/png,image/jpeg,image/webp"
-                onChange={async (e) => {
-                  const file = e.target.files?.[0];
-                  if (!file) return;
-                  const res = await readValidatedImageFile(file);
-                  if (!res.ok) {
-                    pushToast('error', res.error);
-                  } else {
-                    setSubReceiptData(res.dataUrl);
-                    setSubReceiptFileName(file.name);
-                  }
-                  e.target.value = '';
-                }}
-                className="hidden"
-              />
-            </label>
-          </div>
-          {safeSubReceipt && (
-            <div className="flex items-center gap-3 rounded-2xl bg-[#f4f6ff] p-3">
-              <img src={safeSubReceipt} alt="Upgrade receipt preview" className="h-16 w-16 rounded-xl object-cover bg-white" />
-              <div className="flex-1 min-w-0">
-                <div className="font-semibold text-[#1e2547] truncate">{subReceiptFileName || 'Receipt attached'}</div>
-                <div className="text-[#544ee8]">Ready to submit with plan upgrade</div>
+            <div className="rounded-2xl bg-[#f4f6ff] px-4 py-3 text-right tabular-nums shrink-0">
+              <div className="text-[11px] font-semibold text-[#6c7496]">
+                {isKm ? 'គម្រោងបច្ចុប្បន្ន' : 'Current Plan'}
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setSubReceiptData('');
-                  setSubReceiptFileName('');
-                }}
-                className="text-rose-600 font-semibold"
-              >
-                Remove
-              </button>
+              <div className="text-sm font-bold text-[#1e2547]">
+                {currentPlan ? pick(currentPlan.name) : '—'}
+              </div>
+              <div className={`mt-0.5 inline-flex items-center gap-1 text-xs font-bold ${isExpired ? 'text-rose-600' : 'text-[#544ee8]'}`}>
+                <Clock className="h-3.5 w-3.5" />
+                {isExpired
+                  ? isKm
+                    ? 'ផុតកំណត់ហើយ (០ ថ្ងៃ)'
+                    : 'Expired (0 days left)'
+                  : isKm
+                    ? `នៅសល់ ${daysLeft} ថ្ងៃ · ដល់ ${sub ? formatDate(sub.endsAt) : '—'}`
+                    : `${daysLeft} days left · Ends ${sub ? formatDate(sub.endsAt) : '—'}`}
+              </div>
+            </div>
+          </div>
+
+          {isShopClosed && (
+            <div className="flex items-start gap-2.5 rounded-2xl bg-rose-50 border border-rose-200 p-3.5 text-xs text-rose-900">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-rose-600" />
+              <span>
+                {isKm
+                  ? 'ហាងសាធារណៈរបស់អ្នកកំពុងបិទមិនឱ្យអតិថិជនបញ្ជាទិញបានទេ។ សូមជ្រើសរើសគម្រោង ស្កេន QR ខាងក្រោម រួចបង្ហោះវិក្កយបត្រដើម្បីបើកហាងឡើងវិញ។'
+                  : 'Your public storefront is currently closed to new orders. Select a plan, scan the QR below, and upload your payment receipt to reopen your shop.'}
+              </span>
             </div>
           )}
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {plans.map((pl) => (
-            <div key={pl.id} className="soft-card flex flex-col justify-between p-5">
-              <div>
-                <div className="text-sm font-bold text-[#1e2547]">{pick(pl.name)}</div>
-                <div className="mt-1 text-2xl font-bold tabular-nums text-[#544ee8]">
-                  ${pl.priceMonthly}<span className="text-xs font-normal text-[#7880a0]">/mo</span>
-                </div>
-                <p className="mt-2 text-xs text-[#4b5378]">{pick(pl.description)}</p>
-                <p className="mt-2 text-xs text-[#7880a0] tabular-nums">Up to {pl.productLimit} products</p>
+        {/* Step 1: Select Subscription Plan */}
+        <div className="space-y-3">
+          <div className="text-xs font-bold uppercase tracking-wider text-[#6c7496]">
+            {isKm ? 'ជំហានទី ១ · ជ្រើសរើសគម្រោងសេវា' : 'Step 1 · Choose Subscription Plan'}
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {plans.map((pl) => {
+              const isFree = pl.priceMonthly <= 0;
+              const isSelected = !isFree && activeSelectedPlan?.id === pl.id;
+              const isCurrent = pl.id === currentPlan?.id && !isExpired;
+              const planDual = formatDualPrice(
+                pl.priceMonthly,
+                'USD',
+                systemSettings.defaultExchangeRate || shop.exchangeRate,
+              );
+              return (
+                <button
+                  key={pl.id}
+                  type="button"
+                  disabled={isFree}
+                  onClick={() => {
+                    if (!isFree) setSelectedPlanId(pl.id);
+                  }}
+                  className={`soft-card p-5 text-left flex flex-col justify-between transition-all ${
+                    isSelected
+                      ? 'ring-2 ring-[#544ee8] bg-[#f8f9ff]'
+                      : isFree
+                        ? 'opacity-80 cursor-default'
+                        : 'hover:-translate-y-0.5'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-bold text-[#1e2547]">{pick(pl.name)}</span>
+                      {isSelected && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#544ee8]">
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          {isKm ? 'បានជ្រើស' : 'Selected'}
+                        </span>
+                      )}
+                      {!isSelected && isCurrent && (
+                        <span className="text-[11px] font-semibold text-emerald-700">
+                          {isKm ? 'កំពុងប្រើ' : 'Current'}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-2 text-2xl font-extrabold tabular-nums text-[#544ee8]">
+                      {isFree ? (
+                        <>
+                          $0
+                          <span className="text-xs font-semibold text-[#7880a0]">
+                            {' '}
+                            / {trialDays} {isKm ? 'ថ្ងៃ' : 'days'}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          {planDual.primary}
+                          <span className="text-xs font-normal text-[#7880a0]">
+                            /{isKm ? 'ខែ' : 'mo'}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    {!isFree && (
+                      <div className="text-[11px] font-medium text-[#7880a0] tabular-nums">
+                        ≈ {planDual.secondary} · +30 {isKm ? 'ថ្ងៃ' : 'days'}
+                      </div>
+                    )}
+                    <p className="mt-2.5 text-xs text-[#4b5378] leading-relaxed">{pick(pl.description)}</p>
+                  </div>
+                  <div className="mt-4 pt-3 border-t border-[#eef0ff] flex items-center justify-between text-xs">
+                    <span className="text-[#7880a0] tabular-nums">
+                      {isKm ? `ដាក់ទំនិញបាន ${pl.productLimit} មុខ` : `Up to ${pl.productLimit} products`}
+                    </span>
+                    {!isFree && (
+                      <span className="font-bold text-[#544ee8]">
+                        {isSelected ? (isKm ? 'ជ្រើសរួច' : 'Selected') : isKm ? 'ជ្រើសគម្រោង →' : 'Select →'}
+                      </span>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Step 2: Platform QR Image ON TOP + Upload Receipt DIRECTLY BELOW */}
+        {activeSelectedPlan && activeSelectedPlan.priceMonthly > 0 && (
+          <div className="soft-card p-5 sm:p-6 max-w-2xl mx-auto space-y-6">
+            <div className="text-center space-y-1">
+              <div className="text-xs font-bold uppercase tracking-wider text-[#544ee8]">
+                {isKm ? 'ជំហានទី ២ · ស្កេន QR បង់ប្រាក់ទៅ Super Admin' : 'Step 2 · Scan Platform QR to Pay Super Admin'}
               </div>
+              <h3 className="text-lg font-extrabold text-[#1e2547]">
+                {pick(activeSelectedPlan.name)} —{' '}
+                <span className="text-[#544ee8] tabular-nums">
+                  {selectedPlanDual.primary} ({selectedPlanDual.secondary})
+                </span>
+              </h3>
+              <p className="text-xs text-[#6c7496]">
+                {isKm
+                  ? 'ស្កេនរូប QR ខាងក្រោមដើម្បីផ្ទេរប្រាក់ រួចបង្ហោះរូបវិក្កយបត្រនៅផ្នែកខាងក្រោម QR នេះ។ ប្រព័ន្ធនឹងផ្ញើសារប្រាប់ Super Admin តាម Bot ភ្លាមៗ!'
+                  : 'Scan the QR code below to transfer payment, then upload your receipt right underneath. Our Telegram Bot notifies Super Admin immediately.'}
+              </p>
+            </div>
+
+            {/* Super Admin Payment QR Box */}
+            <div className="rounded-3xl bg-[#f4f6ff] p-5 flex flex-col items-center text-center space-y-3">
+              {safePlatformQr ? (
+                <div className="rounded-2xl bg-white p-3.5 shadow-sm ring-1 ring-[#dfe3fb]">
+                  <img
+                    src={safePlatformQr}
+                    alt="Super Admin Platform Payment QR"
+                    className="h-60 w-60 sm:h-64 sm:w-64 object-contain rounded-xl"
+                  />
+                </div>
+              ) : (
+                <div className="flex h-52 w-52 flex-col items-center justify-center rounded-2xl bg-white text-xs text-[#7880a0] p-4 ring-1 ring-[#dfe3fb]">
+                  <QrCode className="h-10 w-10 text-[#544ee8] mb-2" />
+                  {isKm
+                    ? 'Super Admin មិនទាន់បង្ហោះរូប QR នៅឡើយទេ'
+                    : 'Super Admin has not uploaded a QR code yet'}
+                </div>
+              )}
+
+              <div className="space-y-0.5 text-xs">
+                <div className="text-sm font-extrabold text-[#1e2547]">
+                  {systemSettings.platformQrBankName || 'ABA / Bakong KHQR'}
+                </div>
+                <div className="font-semibold text-[#4b5378]">
+                  {systemSettings.platformQrAccountName || 'SUPER MINI SHOP PLATFORM'}
+                </div>
+                {systemSettings.platformQrAccountNumber && (
+                  <div className="font-mono font-bold text-[#544ee8] pt-0.5">
+                    {systemSettings.platformQrAccountNumber}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Directly Underneath QR: Upload Receipt & Notify Super Admin via Bot */}
+            <div className="border-t border-[#eef0ff] pt-5 space-y-4 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-sm font-bold text-[#1e2547]">
+                    {isKm ? 'បង្ហោះវិក្កយបត្របង់ប្រាក់ (Upload Receipt)' : 'Upload Payment Receipt'}
+                  </div>
+                  <p className="text-[#7880a0]">
+                    {isKm
+                      ? 'រូបភាពវិក្កយបត្រ PNG, JPG ឬ WebP (ទំហំអតិបរមា 2MB)'
+                      : 'Upload transfer screenshot (PNG, JPG, or WebP · max 2MB)'}
+                  </p>
+                </div>
+                <label className="soft-btn-secondary inline-flex cursor-pointer items-center gap-1.5 rounded-full px-4 py-2.5 font-semibold">
+                  <Upload className="h-3.5 w-3.5 text-[#544ee8]" />
+                  {safeSubReceipt
+                    ? isKm
+                      ? 'ប្ដូររូបវិក្កយបត្រ'
+                      : 'Replace Receipt'
+                    : isKm
+                      ? 'ជ្រើសរូបវិក្កយបត្រ'
+                      : 'Choose Receipt Image'}
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      const res = await readValidatedImageFile(file);
+                      if (!res.ok) {
+                        pushToast('error', res.error);
+                      } else {
+                        setSubReceiptData(res.dataUrl);
+                        setSubReceiptFileName(file.name);
+                      }
+                      e.target.value = '';
+                    }}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+
+              {safeSubReceipt && (
+                <div className="flex items-center gap-3.5 rounded-2xl bg-[#f4f6ff] p-3">
+                  <img
+                    src={safeSubReceipt}
+                    alt="Subscription receipt preview"
+                    className="h-20 w-20 rounded-xl object-cover bg-white ring-1 ring-[#dfe3fb]"
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className="font-bold text-[#1e2547] truncate">
+                      {subReceiptFileName || (isKm ? 'បានភ្ជាប់វិក្កយបត្រ' : 'Receipt attached')}
+                    </div>
+                    <div className="mt-0.5 text-[#544ee8] font-medium">
+                      {isKm ? 'រួចរាល់សម្រាប់ផ្ញើជូន Super Admin' : 'Ready to submit to Super Admin'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSubReceiptData('');
+                      setSubReceiptFileName('');
+                    }}
+                    className="text-rose-600 font-bold px-2 py-1"
+                  >
+                    {isKm ? 'លុប' : 'Remove'}
+                  </button>
+                </div>
+              )}
+
+              <div>
+                <label className="block font-semibold text-[#4b5378]">
+                  {isKm ? 'កំណត់ចំណាំ ឬលេខប្រតិបត្តិការ (ស្រេចចិត្ត)' : 'Transfer Note / Reference (Optional)'}
+                </label>
+                <input
+                  value={subTransferNote}
+                  onChange={(e) => setSubTransferNote(e.target.value)}
+                  maxLength={240}
+                  placeholder={isKm ? 'ឧ. ABA ឈ្មោះគណនី ឬលេខ Ref...' : 'e.g. ABA account name or ref number...'}
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                />
+              </div>
+
               <button
                 type="button"
-                disabled={pl.id === currentPlan?.id || submittingSub}
+                disabled={submittingSub || !safeSubReceipt}
                 onClick={async () => {
-                  if (pl.priceMonthly > 0 && !safeSubReceipt) {
-                    pushToast('error', 'Please upload a payment receipt image above first.');
+                  if (!safeSubReceipt) {
+                    pushToast(
+                      'error',
+                      isKm
+                        ? 'សូមបង្ហោះរូបវិក្កយបត្របង់ប្រាក់ជាមុនសិន។'
+                        : 'Please upload your payment receipt image first.',
+                    );
                     return;
                   }
                   setSubmittingSub(true);
-                  const res = await submitSubscriptionPayment(shop.id, pl.id, safeSubReceipt || '');
+                  const res = await submitSubscriptionPayment(
+                    shop.id,
+                    activeSelectedPlan.id,
+                    safeSubReceipt,
+                    subTransferNote.trim() || undefined,
+                  );
                   setSubmittingSub(false);
                   if (res.ok) {
+                    setLastSubResult({
+                      telegramNotified: res.telegramNotified,
+                      telegramFallbackUrl: res.telegramFallbackUrl,
+                      planName: pick(activeSelectedPlan.name),
+                    });
                     setSubReceiptData('');
                     setSubReceiptFileName('');
+                    setSubTransferNote('');
                   }
                 }}
-                className="soft-btn-primary mt-4 w-full rounded-full py-2.5 text-xs font-semibold disabled:opacity-40"
+                className="soft-btn-primary w-full inline-flex items-center justify-center gap-2 rounded-full py-3 text-xs font-bold disabled:opacity-45"
               >
-                {pl.id === currentPlan?.id ? 'Current Plan' : submittingSub ? 'Submitting...' : 'Submit Upgrade Receipt'}
+                <Send className="h-4 w-4" />
+                {submittingSub
+                  ? isKm
+                    ? 'កំពុងផ្ញើវិក្កយបត្រ & ជូនដំណឹង Bot...'
+                    : 'Submitting & Notifying Bot...'
+                  : isKm
+                    ? `ផ្ញើវិក្កយបត្រ (${selectedPlanDual.primary}) & ជូនដំណឹង Super Admin តាម Bot`
+                    : `Submit Receipt (${selectedPlanDual.primary}) & Notify Super Admin`}
               </button>
-            </div>
-          ))}
-        </div>
 
+              {lastSubResult && (
+                <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-4 space-y-2.5 text-emerald-900">
+                  <div className="flex items-start gap-2">
+                    <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5 text-emerald-700" />
+                    <div>
+                      <div className="font-bold">
+                        {isKm
+                          ? `បានផ្ញើវិក្កយបត្រគម្រោង ${lastSubResult.planName || ''} រួចរាល់!`
+                          : `Receipt submitted for ${lastSubResult.planName || 'plan'}!`}
+                      </div>
+                      <p className="mt-0.5 text-emerald-800">
+                        {lastSubResult.telegramNotified
+                          ? isKm
+                            ? 'ប្រព័ន្ធបានផ្ញើសារ + រូបវិក្កយបត្រទៅ Super Admin តាម Telegram Bot ដោយស្វ័យប្រវត្តិរួចហើយ។ ពេលអនុម័ត ហាងនឹងបើកដំណើរការវិញភ្លាមៗ។'
+                            : 'Telegram Bot automatically sent your receipt & shop details to Super Admin. Your shop will activate automatically upon approval.'
+                          : isKm
+                            ? 'វិក្កយបត្រត្រូវបានរក្សាទុកក្នុងប្រព័ន្ធ Super Admin រួចហើយ។ អ្នកក៏អាចចុចប៊ូតុងខាងក្រោមដើម្បីផ្ញើសារប្រាប់ Super Admin តាម Telegram ផ្ទាល់ផងដែរ។'
+                            : 'Your receipt is queued in the Super Admin console. You can also notify Super Admin directly on Telegram below.'}
+                      </p>
+                    </div>
+                  </div>
+                  {fallbackTgHref && (
+                    <a
+                      href={fallbackTgHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-full bg-emerald-700 px-3.5 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-800"
+                    >
+                      <Send className="h-3 w-3" />
+                      {isKm ? 'ផ្ញើសារប្រាប់ Super Admin តាម Telegram' : 'Message Super Admin on Telegram'}
+                    </a>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Step 3: Payment History */}
         <div className="soft-card p-5">
-          <h3 className="text-sm font-bold text-[#1e2547] mb-3">Subscription Payment History</h3>
+          <h3 className="text-sm font-bold text-[#1e2547] mb-3">
+            {isKm ? 'ប្រវត្តិការបង់ប្រាក់គម្រោងសេវា' : 'Subscription Payment History'}
+          </h3>
           {history.length === 0 ? (
-            <p className="text-xs text-[#7880a0]">No subscription receipts submitted yet.</p>
+            <p className="text-xs text-[#7880a0]">
+              {isKm ? 'មិនទាន់មានប្រវត្តិការផ្ញើវិក្កយបត្រនៅឡើយទេ។' : 'No subscription receipts submitted yet.'}
+            </p>
           ) : (
             <div className="divide-y divide-[#eef0ff] text-xs">
-              {history.map((h) => (
-                <div key={h.id} className="flex items-center justify-between py-2.5">
-                  <div>
-                    <span className="font-bold text-[#1e2547]">{h.planName}</span> · <span className="text-[#7880a0]">{formatDate(h.submittedAt)}</span>
+              {history.map((h) => {
+                const thumb = sanitizeSafeImageSrc(h.receiptPreview);
+                return (
+                  <div key={h.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      {thumb && (
+                        <img
+                          src={thumb}
+                          alt="Receipt"
+                          className="h-11 w-11 rounded-xl object-cover bg-[#f4f6ff] ring-1 ring-[#dfe3fb] shrink-0"
+                        />
+                      )}
+                      <div className="min-w-0">
+                        <div className="font-bold text-[#1e2547] truncate">
+                          {h.planName} · <span className="tabular-nums text-[#544ee8]">${h.amount.toFixed(2)}</span>
+                        </div>
+                        <div className="text-[11px] text-[#7880a0]">
+                          {formatDate(h.submittedAt)}
+                          {h.telegramNotified ? (isKm ? ' · បានជូនដំណឹង Bot' : ' · Bot Alert Sent') : ''}
+                          {h.note ? ` · ${h.note}` : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <StatusLabel
+                      tone={h.status === 'Paid' ? 'emerald' : h.status === 'Rejected' ? 'red' : 'amber'}
+                      label={h.status}
+                    />
                   </div>
-                  <StatusLabel tone={h.status === 'Paid' ? 'emerald' : h.status === 'Rejected' ? 'red' : 'amber'} label={h.status} />
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

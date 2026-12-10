@@ -214,12 +214,15 @@ export const INITIAL_PLANS: SubscriptionPlan[] = [
   {
     id: 'plan-free',
     code: 'free',
-    name: {km: 'ឥតគិតថ្លៃ (Free)', en: 'Free Starter'},
+    name: {km: 'សាកល្បងឥតគិតថ្លៃ ១៤ ថ្ងៃ', en: '14-Day Free Trial'},
     priceMonthly: 0,
     productLimit: 25,
     offlineSyncEnabled: true,
     customBannersLimit: 1,
-    description: {km: 'សមស្របសម្រាប់អ្នកចាប់ផ្តើមលក់អនឡាញដំបូង', en: 'For new merchants launching their first storefront'},
+    description: {
+      km: 'ប្រើប្រាស់ដោយឥតគិតថ្លៃ ១៤ ថ្ងៃសម្រាប់គណនីហាងថ្មី — ហាងនឹងបិទដោយស្វ័យប្រវត្តិពេលផុតកំណត់',
+      en: 'Free 14-day trial for new shop accounts — storefront auto-closes when trial ends',
+    },
     active: true,
   },
   {
@@ -266,4 +269,11 @@ export const INITIAL_SYSTEM_SETTINGS: SystemSettings = {
   botUsername: '@SuperMiniShopBot',
   defaultExchangeRate: 4100,
   rateLimitPerMin: 20,
+  freeTrialDays: 14,
+  platformQrBankName: 'ABA Bank / Bakong KHQR',
+  platformQrAccountName: 'SUPER MINI SHOP PLATFORM',
+  platformQrAccountNumber: '000 123 456',
+  platformQrImageUrl: buildKhqrSvgDataUrl('ABA / Bakong KHQR', 'SUPER MINI SHOP', 'SMS'),
+  superAdminTelegramChatId: '',
+  superAdminTelegramHandle: '@SuperMiniShopBot',
 };

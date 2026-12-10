@@ -21,6 +21,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Store,
+  Upload,
   Users,
   X,
   XCircle,
@@ -32,7 +33,7 @@ import {
 } from '../../components/common/SoftUIWidgets';
 import {LanguageToggle, StatusLabel} from '../../components/common/UIPrimitives';
 import {useTranslation} from '../../i18n';
-import {sanitizeSafeImageSrc} from '../../lib/sanitize';
+import {readValidatedImageFile, sanitizeSafeImageSrc} from '../../lib/sanitize';
 import {useApp} from '../../stores/AppContext';
 import type {AdminLog, Currency, Shop, ShopTypeSlug} from '../../types';
 
@@ -69,6 +70,7 @@ export const SuperAdminView: React.FC = () => {
     updateShopAdmin,
     savePlanAdmin,
     reviewPlatformPayment,
+    manageSubscriptionAdmin,
     resolveTicketAdmin,
     saveSystemSettingsAdmin,
     adminVerified,
@@ -85,8 +87,27 @@ export const SuperAdminView: React.FC = () => {
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [ticketReply, setTicketReply] = useState<Record<string, string>>({});
   const [botUsername, setBotUsername] = useState(systemSettings.botUsername);
+  const [superAdminTelegramChatId, setSuperAdminTelegramChatId] = useState(
+    systemSettings.superAdminTelegramChatId || '',
+  );
+  const [superAdminTelegramHandle, setSuperAdminTelegramHandle] = useState(
+    systemSettings.superAdminTelegramHandle || '',
+  );
   const [defaultRate, setDefaultRate] = useState(systemSettings.defaultExchangeRate);
   const [rateLimitPerMin, setRateLimitPerMin] = useState(systemSettings.rateLimitPerMin);
+  const [freeTrialDays, setFreeTrialDays] = useState(systemSettings.freeTrialDays || 14);
+  const [platformQrBankName, setPlatformQrBankName] = useState(
+    systemSettings.platformQrBankName || 'ABA / Bakong KHQR',
+  );
+  const [platformQrAccountName, setPlatformQrAccountName] = useState(
+    systemSettings.platformQrAccountName || 'SUPER MINI SHOP PLATFORM',
+  );
+  const [platformQrAccountNumber, setPlatformQrAccountNumber] = useState(
+    systemSettings.platformQrAccountNumber || '',
+  );
+  const [platformQrImageUrl, setPlatformQrImageUrl] = useState(
+    systemSettings.platformQrImageUrl || '',
+  );
   const [savingAction, setSavingAction] = useState<string | null>(null);
   const [previewReceiptUrl, setPreviewReceiptUrl] = useState<string | null>(null);
   const [editingShop, setEditingShop] = useState<Shop | null>(null);
@@ -120,8 +141,15 @@ export const SuperAdminView: React.FC = () => {
 
   useEffect(() => {
     setBotUsername(systemSettings.botUsername);
+    setSuperAdminTelegramChatId(systemSettings.superAdminTelegramChatId || '');
+    setSuperAdminTelegramHandle(systemSettings.superAdminTelegramHandle || '');
     setDefaultRate(systemSettings.defaultExchangeRate);
     setRateLimitPerMin(systemSettings.rateLimitPerMin);
+    setFreeTrialDays(systemSettings.freeTrialDays || 14);
+    setPlatformQrBankName(systemSettings.platformQrBankName || 'ABA / Bakong KHQR');
+    setPlatformQrAccountName(systemSettings.platformQrAccountName || 'SUPER MINI SHOP PLATFORM');
+    setPlatformQrAccountNumber(systemSettings.platformQrAccountNumber || '');
+    setPlatformQrImageUrl(systemSettings.platformQrImageUrl || '');
   }, [systemSettings]);
 
   useEffect(() => {
@@ -781,37 +809,109 @@ export const SuperAdminView: React.FC = () => {
 
           {activeTab === 'subscriptions' && (
             <div className="soft-card overflow-hidden">
-              <div className="border-b border-[#eef0ff] px-5 py-3.5 text-sm font-bold text-[#1e2547]">Shop Subscriptions</div>
-              <table className="w-full text-left text-xs">
-                <thead className="bg-[#f7f8ff] text-[#7880a0] border-b border-[#eef0ff]">
-                  <tr>
-                    <th className="p-3.5">Shop</th>
-                    <th className="p-3.5">Plan</th>
-                    <th className="p-3.5">Status</th>
-                    <th className="p-3.5">Ends At</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#eef0ff]">
-                  {subscriptions.map((sub) => {
-                    const s = shops.find((x) => x.id === sub.shopId);
-                    const p = plans.find((x) => x.id === sub.planId);
-                    return (
-                      <tr key={sub.id} className="hover:bg-[#f7f8ff]/80">
-                        <td className="p-3.5 font-bold text-[#1e2547]">{s ? pick(s.name) : sub.shopId}</td>
-                        <td className="p-3.5 text-[#4b5378]">{p ? pick(p.name) : sub.planId}</td>
-                        <td className="p-3.5 font-bold text-[#544ee8]">{sub.status}</td>
-                        <td className="p-3.5 text-[#7880a0]">{formatDate(sub.endsAt)}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+              <div className="border-b border-[#eef0ff] px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-sm font-bold text-[#1e2547]">Shop Subscriptions & Auto-Close Status</div>
+                  <div className="text-[11px] text-[#7880a0]">
+                    Expired trials/subscriptions automatically close the shop storefront until renewed.
+                  </div>
+                </div>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-[#f7f8ff] text-[#7880a0] border-b border-[#eef0ff]">
+                    <tr>
+                      <th className="p-3.5">Shop</th>
+                      <th className="p-3.5">Shop Status</th>
+                      <th className="p-3.5">Plan</th>
+                      <th className="p-3.5">Sub Status</th>
+                      <th className="p-3.5">Ends / Days Left</th>
+                      <th className="p-3.5 text-right">Controls</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#eef0ff]">
+                    {subscriptions.map((sub) => {
+                      const s = shops.find((x) => x.id === sub.shopId);
+                      const p = plans.find((x) => x.id === sub.planId);
+                      const endsMs = Date.parse(sub.endsAt);
+                      const daysLeft = Number.isFinite(endsMs)
+                        ? Math.max(0, Math.ceil((endsMs - Date.now()) / 86_400_000))
+                        : 0;
+                      const isExpired = sub.status === 'expired' || daysLeft <= 0;
+                      return (
+                        <tr key={sub.id} className="hover:bg-[#f7f8ff]/80">
+                          <td className="p-3.5 font-bold text-[#1e2547]">{s ? pick(s.name) : sub.shopId}</td>
+                          <td className="p-3.5">
+                            <StatusLabel
+                              tone={s?.status === 'active' ? 'emerald' : 'red'}
+                              label={
+                                s?.disabledReason === 'subscription_expired'
+                                  ? 'Auto-Closed'
+                                  : s?.status || 'unknown'
+                              }
+                            />
+                          </td>
+                          <td className="p-3.5 text-[#4b5378]">
+                            {p ? pick(p.name) : sub.planId}
+                            {sub.isTrial ? ' (Trial)' : ''}
+                          </td>
+                          <td className="p-3.5">
+                            <StatusLabel
+                              tone={sub.status === 'active' ? 'emerald' : sub.status === 'expired' ? 'red' : 'amber'}
+                              label={sub.status}
+                            />
+                          </td>
+                          <td className="p-3.5 text-[#7880a0] tabular-nums">
+                            {formatDate(sub.endsAt)} ·{' '}
+                            <strong className={isExpired ? 'text-rose-600' : 'text-[#544ee8]'}>
+                              {daysLeft}d left
+                            </strong>
+                          </td>
+                          <td className="p-3.5 text-right">
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                disabled={savingAction === `act-${sub.shopId}`}
+                                onClick={async () => {
+                                  setSavingAction(`act-${sub.shopId}`);
+                                  await manageSubscriptionAdmin(sub.shopId, 'activate_30d');
+                                  setSavingAction(null);
+                                }}
+                                className="soft-btn-primary rounded-full px-3 py-1 font-semibold disabled:opacity-50"
+                              >
+                                +30d & Open
+                              </button>
+                              <button
+                                type="button"
+                                disabled={savingAction === `exp-${sub.shopId}`}
+                                onClick={async () => {
+                                  setSavingAction(`exp-${sub.shopId}`);
+                                  await manageSubscriptionAdmin(sub.shopId, 'expire_now');
+                                  setSavingAction(null);
+                                }}
+                                className="rounded-full bg-rose-50 px-3 py-1 font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                              >
+                                Expire & Close
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
 
           {activeTab === 'platformPayments' && (
             <div className="space-y-4">
-              <h2 className="text-lg font-bold text-[#1e2547]">Platform Subscription Payment Receipts</h2>
+              <div>
+                <h2 className="text-lg font-bold text-[#1e2547]">Platform Subscription Payment Receipts</h2>
+                <p className="text-xs text-[#7880a0]">
+                  Approving a receipt automatically extends the shop by +30 days, reopens auto-closed shops, and notifies the owner via Telegram Bot.
+                </p>
+              </div>
               {platformPayments.length === 0 ? (
                 <div className="soft-card p-6 text-center text-xs text-[#7880a0]">
                   No platform subscription payments submitted yet.
@@ -826,8 +926,8 @@ export const SuperAdminView: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => setPreviewReceiptUrl(safeReceipt)}
-                            className="h-14 w-14 shrink-0 overflow-hidden rounded-xl bg-[#f4f6ff] ring-1 ring-[#dfe3fb] hover:ring-[#544ee8]"
-                            title="Preview uploaded receipt"
+                            className="h-16 w-16 shrink-0 overflow-hidden rounded-xl bg-[#f4f6ff] ring-1 ring-[#dfe3fb] hover:ring-[#544ee8]"
+                            title="Click to inspect uploaded receipt"
                           >
                             <img src={safeReceipt} alt={`Receipt ${pp.shopName}`} className="h-full w-full object-cover" />
                           </button>
@@ -836,7 +936,9 @@ export const SuperAdminView: React.FC = () => {
                           <div className="text-sm font-bold text-[#1e2547] truncate">{pp.shopName}</div>
                           <div className="text-[#7880a0]">
                             {pp.planName} · Submitted {formatDate(pp.submittedAt)}
+                            {pp.telegramNotified ? ' · Bot Alert Sent' : ''}
                           </div>
+                          {pp.note && <div className="mt-0.5 text-[#4b5378]">Note: {pp.note}</div>}
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-3">
@@ -850,9 +952,9 @@ export const SuperAdminView: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => void reviewPlatformPayment(pp.id, 'Paid')}
-                              className="soft-btn-primary inline-flex items-center gap-1 rounded-full px-3 py-1.5 font-semibold"
+                              className="soft-btn-primary inline-flex items-center gap-1 rounded-full px-3.5 py-1.5 font-semibold"
                             >
-                              <CheckCircle2 className="h-3.5 w-3.5" /> Approve
+                              <CheckCircle2 className="h-3.5 w-3.5" /> Approve (+30d & Open)
                             </button>
                             <button
                               type="button"
@@ -872,14 +974,44 @@ export const SuperAdminView: React.FC = () => {
           )}
 
           {activeTab === 'telegramSettings' && (
-            <div className="soft-card max-w-lg p-6 space-y-4 text-sm">
-              <h2 className="font-bold text-[#1e2547]">Telegram Bot Integration Settings</h2>
+            <div className="soft-card max-w-xl p-6 space-y-4 text-sm">
+              <h2 className="font-bold text-[#1e2547]">Telegram Bot & Super Admin Alert Settings</h2>
               <div>
                 <label className="block text-xs font-semibold text-[#4b5378]">Public Bot Username</label>
-                <input value={botUsername} onChange={(e) => setBotUsername(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none" />
+                <input
+                  value={botUsername}
+                  onChange={(e) => setBotUsername(e.target.value)}
+                  placeholder="@SuperMiniShopBot"
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#4b5378]">
+                  Super Admin Telegram Chat ID (Auto-receives Subscription Receipts via Bot)
+                </label>
+                <input
+                  value={superAdminTelegramChatId}
+                  onChange={(e) => setSuperAdminTelegramChatId(e.target.value)}
+                  placeholder="e.g. 123456789 (send /start to your bot first)"
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 font-mono text-[#1e2547] focus:outline-none"
+                />
+                <p className="mt-1 text-[11px] text-[#7880a0]">
+                  When a shop owner uploads a subscription receipt, the backend automatically sends the receipt photo & details to this Chat ID using server-side <code className="font-mono">TELEGRAM_BOT_TOKEN</code>.
+                </p>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#4b5378]">
+                  Super Admin Telegram @Handle (Fallback Direct Contact)
+                </label>
+                <input
+                  value={superAdminTelegramHandle}
+                  onChange={(e) => setSuperAdminTelegramHandle(e.target.value)}
+                  placeholder="@SuperMiniShopAdmin"
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none"
+                />
               </div>
               <p className="text-xs text-[#7880a0]">
-                TELEGRAM_BOT_TOKEN and TELEGRAM_WEBHOOK_SECRET are stored strictly as server-side Edge Function secrets and are never exposed in the frontend bundle.
+                <code className="font-mono">TELEGRAM_BOT_TOKEN</code> and <code className="font-mono">TELEGRAM_WEBHOOK_SECRET</code> remain strictly server-side environment secrets and are never exposed to the browser.
               </p>
               <button
                 type="button"
@@ -888,6 +1020,8 @@ export const SuperAdminView: React.FC = () => {
                   setSavingAction('telegram');
                   const res = await saveSystemSettingsAdmin({
                     botUsername: botUsername.trim() || '@SuperMiniShopBot',
+                    superAdminTelegramChatId: superAdminTelegramChatId.trim(),
+                    superAdminTelegramHandle: superAdminTelegramHandle.trim(),
                   });
                   setSavingAction(null);
                   if (!res.ok) {
@@ -961,16 +1095,121 @@ export const SuperAdminView: React.FC = () => {
           )}
 
           {activeTab === 'systemSettings' && (
-            <div className="soft-card max-w-lg p-6 space-y-4 text-sm">
-              <h2 className="font-bold text-[#1e2547]">Global Platform Settings</h2>
+            <div className="soft-card max-w-2xl p-6 space-y-5 text-sm">
               <div>
-                <label className="block text-xs font-semibold text-[#4b5378]">Default Exchange Rate (KHR per USD)</label>
-                <input type="number" value={defaultRate} onChange={(e) => setDefaultRate(Number(e.target.value))} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 tabular-nums text-[#1e2547] focus:outline-none" />
+                <h2 className="font-bold text-[#1e2547]">Global Platform & Subscription QR Settings</h2>
+                <p className="text-xs text-[#7880a0]">
+                  Configure the 14-day free trial length and your Super Admin KHQR / Bank QR shown to shop owners on the Subscription page.
+                </p>
               </div>
-              <div>
-                <label className="block text-xs font-semibold text-[#4b5378]">Order Tracking Rate Limit (req/min)</label>
-                <input type="number" value={rateLimitPerMin} onChange={(e) => setRateLimitPerMin(Number(e.target.value))} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 tabular-nums text-[#1e2547] focus:outline-none" />
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-[#4b5378]">New Shop Free Trial (Days)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={90}
+                    value={freeTrialDays}
+                    onChange={(e) => setFreeTrialDays(Number(e.target.value))}
+                    className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 tabular-nums text-[#1e2547] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#4b5378]">Default Rate (KHR / USD)</label>
+                  <input
+                    type="number"
+                    value={defaultRate}
+                    onChange={(e) => setDefaultRate(Number(e.target.value))}
+                    className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 tabular-nums text-[#1e2547] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#4b5378]">Tracking Rate Limit (/min)</label>
+                  <input
+                    type="number"
+                    value={rateLimitPerMin}
+                    onChange={(e) => setRateLimitPerMin(Number(e.target.value))}
+                    className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 tabular-nums text-[#1e2547] focus:outline-none"
+                  />
+                </div>
               </div>
+
+              <div className="border-t border-[#eef0ff] pt-4 space-y-4">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-[#544ee8]">
+                  Super Admin Subscription Payment QR (Shown to Shop Owners)
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-[#4b5378]">Bank / KHQR Name</label>
+                    <input
+                      value={platformQrBankName}
+                      onChange={(e) => setPlatformQrBankName(e.target.value)}
+                      placeholder="ABA / Bakong KHQR"
+                      className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-xs text-[#1e2547] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[#4b5378]">Account Holder Name</label>
+                    <input
+                      value={platformQrAccountName}
+                      onChange={(e) => setPlatformQrAccountName(e.target.value)}
+                      placeholder="SUPER MINI SHOP"
+                      className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-xs text-[#1e2547] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[#4b5378]">Account Number</label>
+                    <input
+                      value={platformQrAccountNumber}
+                      onChange={(e) => setPlatformQrAccountNumber(e.target.value)}
+                      placeholder="000 123 456"
+                      className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 font-mono text-xs text-[#1e2547] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-4 rounded-2xl bg-[#f4f6ff] p-4">
+                  {sanitizeSafeImageSrc(platformQrImageUrl) ? (
+                    <img
+                      src={sanitizeSafeImageSrc(platformQrImageUrl) || ''}
+                      alt="Platform Payment QR Preview"
+                      className="h-28 w-28 rounded-xl bg-white object-contain p-1.5 ring-1 ring-[#dfe3fb]"
+                    />
+                  ) : (
+                    <div className="flex h-28 w-28 items-center justify-center rounded-xl bg-white text-[11px] text-[#7880a0]">
+                      No QR uploaded
+                    </div>
+                  )}
+                  <div className="flex-1 min-w-[200px] space-y-2 text-xs">
+                    <div className="font-bold text-[#1e2547]">Upload Real Super Admin KHQR / Bank QR Image</div>
+                    <p className="text-[#7880a0]">
+                      Upload your ABA / ACLEDA / Bakong KHQR image (PNG, JPG, or WebP · max 2MB). Shop owners will scan this QR and upload their receipt directly below it.
+                    </p>
+                    <label className="soft-btn-secondary inline-flex cursor-pointer items-center gap-1.5 rounded-full px-4 py-2 font-semibold">
+                      <Upload className="h-3.5 w-3.5 text-[#544ee8]" />
+                      Upload Platform QR Image
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          const res = await readValidatedImageFile(file);
+                          if (!res.ok) {
+                            pushToast('error', res.error);
+                          } else {
+                            setPlatformQrImageUrl(res.dataUrl);
+                          }
+                          e.target.value = '';
+                        }}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </div>
+
               <button
                 type="button"
                 disabled={savingAction === 'settings'}
@@ -979,6 +1218,11 @@ export const SuperAdminView: React.FC = () => {
                   const res = await saveSystemSettingsAdmin({
                     defaultExchangeRate: Number(defaultRate) || 4100,
                     rateLimitPerMin: Number(rateLimitPerMin) || 20,
+                    freeTrialDays: Math.min(90, Math.max(1, Number(freeTrialDays) || 14)),
+                    platformQrBankName: platformQrBankName.trim(),
+                    platformQrAccountName: platformQrAccountName.trim(),
+                    platformQrAccountNumber: platformQrAccountNumber.trim(),
+                    platformQrImageUrl: platformQrImageUrl.trim(),
                   });
                   setSavingAction(null);
                   if (!res.ok) {
@@ -987,7 +1231,7 @@ export const SuperAdminView: React.FC = () => {
                 }}
                 className="soft-btn-primary rounded-full px-5 py-2.5 text-xs font-semibold disabled:opacity-50"
               >
-                {savingAction === 'settings' ? 'Saving...' : 'Save System Settings'}
+                {savingAction === 'settings' ? 'Saving...' : 'Save Platform & QR Settings'}
               </button>
             </div>
           )}

@@ -99,13 +99,46 @@ export const PublicStorefrontView: React.FC = () => {
   const [trackingLoading, setTrackingLoading] = useState(false);
   const [trackResult, setTrackResult] = useState<Awaited<ReturnType<typeof trackOrderPublic>> | null>(null);
 
-  const shop = useMemo(
-    () =>
-      shops.find((s) => s.slug === activeStoreSlug) ||
-      shops.find((s) => s.status === 'active') ||
-      shops[0],
-    [shops, activeStoreSlug],
-  );
+  const [closedShopInfo, setClosedShopInfo] = useState<{
+    name: {km: string; en: string};
+    disabledReason: string | null;
+    status: string;
+  } | null>(null);
+
+  const shop = useMemo(() => {
+    if (activeStoreSlug) {
+      return shops.find((s) => s.slug === activeStoreSlug && s.status === 'active');
+    }
+    return shops.find((s) => s.status === 'active') || shops[0];
+  }, [shops, activeStoreSlug]);
+
+  useEffect(() => {
+    if (!activeStoreSlug || shop) {
+      setClosedShopInfo(null);
+      return;
+    }
+    let active = true;
+    void fetch(`/api/public/shops/${encodeURIComponent(activeStoreSlug)}/status`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: {exists?: boolean; status?: string; disabledReason?: string | null; name?: {km: string; en: string}} | null) => {
+        if (!active) return;
+        if (data?.exists && data.status && data.status !== 'active' && data.name) {
+          setClosedShopInfo({
+            name: data.name,
+            disabledReason: data.disabledReason || null,
+            status: data.status,
+          });
+        } else {
+          setClosedShopInfo(null);
+        }
+      })
+      .catch(() => {
+        if (active) setClosedShopInfo(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeStoreSlug, shop]);
 
   // Switch to shared ordered-items page automatically when opened via #/shop/:slug/order/:orderNumber?token=...
   useEffect(() => {
@@ -226,6 +259,31 @@ export const PublicStorefrontView: React.FC = () => {
         <div className="min-h-screen bg-[#eceffd] flex items-center justify-center p-6">
           <div className="soft-card p-6 text-sm font-semibold text-[#4b5378]">
             Loading storefront catalog...
+          </div>
+        </div>
+      );
+    }
+    if (closedShopInfo) {
+      const isExpired = closedShopInfo.disabledReason === 'subscription_expired';
+      return (
+        <div className="min-h-screen bg-[#eceffd] flex flex-col">
+          <div className="m-auto max-w-md px-6">
+            <div className="soft-card p-7 text-center space-y-4">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-100 text-amber-700">
+                <Store className="h-6 w-6" />
+              </div>
+              <h1 className="text-lg font-bold text-[#1e2547]">{pick(closedShopInfo.name)}</h1>
+              <p className="text-sm font-semibold text-amber-800">
+                {isExpired
+                  ? 'ហាងនេះត្រូវបានបិទបណ្តោះអាសន្ន · គម្រោងសេវាបានផុតកំណត់'
+                  : 'ហាងនេះត្រូវបានផ្អាកដំណើរការបណ្តោះអាសន្ន'}
+              </p>
+              <p className="text-xs text-[#6c7496] leading-relaxed">
+                {isExpired
+                  ? 'This shop is temporarily closed because its subscription or 14-day free trial has ended. It will reopen automatically once renewed.'
+                  : 'This storefront is temporarily unavailable.'}
+              </p>
+            </div>
           </div>
         </div>
       );

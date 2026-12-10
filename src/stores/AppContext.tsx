@@ -313,7 +313,17 @@ interface AppContextValue {
     orderNumber: string,
     phoneOrToken: string,
   ) => Promise<{ok: boolean; error?: string; summary?: PublicTrackSummary}>;
-  submitSubscriptionPayment: (shopId: string, planId: string, receiptPreview: string) => Promise<{ok: boolean; error?: string}>;
+  submitSubscriptionPayment: (
+    shopId: string,
+    planId: string,
+    receiptPreview: string,
+    note?: string,
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    telegramNotified?: boolean;
+    telegramFallbackUrl?: string;
+  }>;
   addSupportTicket: (shopId: string, subject: string, message: string) => Promise<void>;
   markNotificationRead: (id: string) => Promise<void>;
 
@@ -329,6 +339,11 @@ interface AppContextValue {
   toggleShopStatusAdmin: (shopId: string, status: Shop['status']) => Promise<void>;
   savePlanAdmin: (planId: string, patch: {priceMonthly: number; productLimit: number}) => Promise<{ok: boolean; error?: string}>;
   reviewPlatformPayment: (paymentId: string, decision: 'Paid' | 'Rejected', note?: string) => Promise<void>;
+  manageSubscriptionAdmin: (
+    shopId: string,
+    action: 'activate_30d' | 'expire_now',
+    planId?: string,
+  ) => Promise<void>;
   resolveTicketAdmin: (ticketId: string, reply: string) => Promise<void>;
   saveSystemSettingsAdmin: (patch: Partial<SystemSettings>) => Promise<{ok: boolean; error?: string}>;
   recordAdminAudit: (entry: {
@@ -1674,22 +1689,45 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     _shopId,
     planId,
     receiptPreview,
+    note = '',
   ) => {
     const token = ownerBearerTokenRef.current;
     if (!token) return {ok: false, error: 'Owner authentication required.'};
     const res = await fetch('/api/owner/subscription-payments', {
       method: 'POST',
       headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
-      body: JSON.stringify({planId, receiptPreview}),
+      body: JSON.stringify({planId, receiptPreview, note}),
     });
-    const data = (await res.json().catch(() => ({}))) as {payment?: PlatformPayment; error?: string};
+    const data = (await res.json().catch(() => ({}))) as {
+      payment?: PlatformPayment;
+      subscription?: Subscription;
+      telegramNotified?: boolean;
+      telegramFallbackUrl?: string;
+      error?: string;
+    };
     if (!res.ok || !data.payment) {
       pushToast('error', data.error || 'Could not submit subscription receipt.');
       return {ok: false, error: data.error};
     }
     setPlatformPayments((prev) => [data.payment!, ...prev]);
-    pushToast('info', 'Subscription receipt submitted for Super Admin review.');
-    return {ok: true};
+    if (data.subscription) {
+      setSubscriptions((prev) =>
+        prev.some((s) => s.id === data.subscription!.id)
+          ? prev.map((s) => (s.id === data.subscription!.id ? data.subscription! : s))
+          : [data.subscription!, ...prev],
+      );
+    }
+    pushToast(
+      'success',
+      data.telegramNotified
+        ? 'Receipt submitted & Super Admin notified via Telegram Bot!'
+        : 'Subscription receipt submitted for Super Admin verification.',
+    );
+    return {
+      ok: true,
+      telegramNotified: data.telegramNotified,
+      telegramFallbackUrl: data.telegramFallbackUrl,
+    };
   };
 
   const addSupportTicket = async (_shopId: string, subject: string, message: string) => {
@@ -1940,6 +1978,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     const data = (await res.json().catch(() => ({}))) as {
       payment?: PlatformPayment;
       subscriptions?: Subscription[];
+      shops?: Shop[];
       auditEntry?: AdminLog;
       error?: string;
     };
@@ -1949,8 +1988,50 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     }
     setPlatformPayments((prev) => prev.map((p) => (p.id === data.payment!.id ? data.payment! : p)));
     if (data.subscriptions) setSubscriptions(data.subscriptions);
+    if (data.shops) setShops(data.shops);
     if (data.auditEntry) mergeAdminAuditLogs([data.auditEntry]);
-    pushToast('success', `Platform payment marked ${decision}.`);
+    pushToast(
+      'success',
+      decision === 'Paid'
+        ? 'Approved! Subscription extended +30 days & shop is now live.'
+        : 'Platform payment marked Rejected.',
+    );
+  };
+
+  const manageSubscriptionAdmin: AppContextValue['manageSubscriptionAdmin'] = async (
+    shopId,
+    action,
+    planId,
+  ) => {
+    const token = adminBearerTokenRef.current;
+    if (!token) {
+      pushToast('error', 'Super Admin verification required.');
+      return;
+    }
+    const res = await fetch(`/api/admin/subscriptions/${encodeURIComponent(shopId)}/manage`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      body: JSON.stringify({action, planId}),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      subscriptions?: Subscription[];
+      shops?: Shop[];
+      auditEntry?: AdminLog;
+      error?: string;
+    };
+    if (!res.ok) {
+      pushToast('error', data.error || 'Could not update subscription.');
+      return;
+    }
+    if (data.subscriptions) setSubscriptions(data.subscriptions);
+    if (data.shops) setShops(data.shops);
+    if (data.auditEntry) mergeAdminAuditLogs([data.auditEntry]);
+    pushToast(
+      'info',
+      action === 'expire_now'
+        ? 'Subscription expired and shop auto-closed.'
+        : 'Subscription activated for 30 days and shop reopened.',
+    );
   };
 
   const resolveTicketAdmin = async (ticketId: string, reply: string) => {
@@ -2096,6 +2177,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         toggleShopStatusAdmin,
         savePlanAdmin,
         reviewPlatformPayment,
+        manageSubscriptionAdmin,
         resolveTicketAdmin,
         saveSystemSettingsAdmin,
         recordAdminAudit,

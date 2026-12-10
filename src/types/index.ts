@@ -65,6 +65,7 @@ export interface Shop {
   currency: Currency;
   exchangeRate: number; // KHR per 1 USD
   status: 'active' | 'disabled' | 'suspended';
+  disabledReason?: 'subscription_expired' | 'admin_suspended' | 'admin_disabled';
   phone: string;
   telegramHandle: string;
   address: string;
@@ -283,6 +284,7 @@ export interface Subscription {
   shopId: string;
   planId: string;
   status: 'active' | 'pending_payment' | 'expired' | 'cancelled';
+  isTrial?: boolean;
   startsAt: string;
   endsAt: string;
 }
@@ -292,6 +294,7 @@ export interface PlatformPayment {
   shopId: string;
   shopName: string;
   subscriptionId: string;
+  planId?: string;
   planName: string;
   amount: number;
   status: PaymentStatus;
@@ -300,6 +303,7 @@ export interface PlatformPayment {
   reviewedBy?: string;
   reviewedAt?: string;
   note?: string;
+  telegramNotified?: boolean;
 }
 
 export interface NotificationItem {
@@ -394,5 +398,12 @@ export interface SystemSettings {
   botUsername: string;
   defaultExchangeRate: number;
   rateLimitPerMin: number;
+  freeTrialDays?: number;
+  platformQrBankName?: string;
+  platformQrAccountName?: string;
+  platformQrAccountNumber?: string;
+  platformQrImageUrl?: string;
+  superAdminTelegramChatId?: string;
+  superAdminTelegramHandle?: string;
 }
 

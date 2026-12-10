@@ -1,27 +1,26 @@
 import React, {useEffect, useMemo, useState} from 'react';
 import {
-  ArrowDownLeft,
-  ArrowUpRight,
+  AlertTriangle,
   BarChart3,
   Bell,
   Boxes,
+  CheckCircle2,
   ChevronRight,
+  Clock,
   Copy,
   CreditCard,
-  DollarSign,
   ExternalLink,
   FolderTree,
   HelpCircle,
-  Home,
   Image,
   KeyRound,
   LayoutDashboard,
   Link2,
-  Lock,
   LogOut,
   Menu,
   Package,
-  Search,
+  Plus,
+  QrCode,
   Send,
   Settings,
   ShieldAlert,
@@ -34,13 +33,6 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import {
-  AreaLineChart,
-  GradientShopCard,
-  RadialRingGauge,
-  SoftSlider,
-  SparklineCard,
-} from '../../components/common/SoftUIWidgets';
 import {SyncBar} from '../../components/common/SyncBar';
 import {EmptyState, LanguageToggle, StatusLabel} from '../../components/common/UIPrimitives';
 import {useTranslation} from '../../i18n';
@@ -81,7 +73,8 @@ type OwnerTab =
   | 'support';
 
 export const OwnerDashboardView: React.FC = () => {
-  const {t, pick, formatDualPrice, formatDate} = useTranslation();
+  const {locale, t, pick, formatDualPrice, formatDate} = useTranslation();
+  const isKm = locale === 'km';
   const {
     setWorkspace,
     ownerInitialTab,
@@ -95,11 +88,13 @@ export const OwnerDashboardView: React.FC = () => {
     logoutShopOwner,
     products,
     orders,
+    subscriptions,
+    plans,
+    platformPayments,
     notifications,
     markNotificationRead,
     markOrderTelegramSent,
     pushToast,
-    updateShop,
   } = useApp();
 
   const [activeTab, setActiveTab] = useState<OwnerTab>('dashboard');
@@ -127,10 +122,6 @@ export const OwnerDashboardView: React.FC = () => {
       setOwnerInitialTab(null);
     }
   }, [ownerInitialTab, setOwnerInitialTab]);
-
-  // Interactive sliders in dashboard overview
-  const [goalTarget, setGoalTarget] = useState(500);
-  const [lowStockThresholdSlider, setLowStockThresholdSlider] = useState(8);
 
   const navItems: {id: OwnerTab; label: string; icon: React.ComponentType<{className?: string}>}[] = [
     {id: 'dashboard', label: t('nav.dashboard'), icon: LayoutDashboard},
@@ -327,15 +318,32 @@ export const OwnerDashboardView: React.FC = () => {
     );
   }
 
-  const totalSales = shopOrders.filter((o) => o.status !== 'Cancelled').reduce((s, o) => s + o.total, 0);
+  const validOrders = shopOrders.filter((o) => o.status !== 'Cancelled');
   const paidSales = shopOrders.filter((o) => o.paymentStatus === 'Paid').reduce((s, o) => s + o.total, 0);
-  const pendingSales = shopOrders
+  const pendingVerificationOrders = shopOrders.filter((o) => o.paymentStatus === 'Pending Verification');
+  const pendingPaymentAmount = shopOrders
     .filter((o) => o.paymentStatus === 'Pending Verification' || o.paymentStatus === 'Unpaid')
     .reduce((s, o) => s + o.total, 0);
-  const goalPct = Math.min(100, Math.round((totalSales / Math.max(goalTarget, 1)) * 100));
-  const fulfillmentPct = shopOrders.length
-    ? Math.round((shopOrders.filter((o) => o.status !== 'Pending').length / shopOrders.length) * 100)
+  const pendingOrdersCount = shopOrders.filter((o) => o.status === 'Pending').length;
+  const lowStockCount = shopProducts.filter((p) => p.stock <= p.lowStockThreshold).length;
+
+  const shopSub = subscriptions.find((s) => s.shopId === currentOwnerShop.id);
+  const currentPlan = plans.find((p) => p.id === shopSub?.planId) || plans[0];
+  const hasPendingSubReceipt = platformPayments.some(
+    (pp) => pp.shopId === currentOwnerShop.id && pp.status === 'Pending Verification',
+  );
+  const endsMs = shopSub ? Date.parse(shopSub.endsAt) : NaN;
+  const daysRemaining = Number.isFinite(endsMs)
+    ? Math.max(0, Math.ceil((endsMs - Date.now()) / 86_400_000))
     : 0;
+  const isShopClosedByExpiry =
+    currentOwnerShop.disabledReason === 'subscription_expired' ||
+    shopSub?.status === 'expired' ||
+    (Number.isFinite(endsMs) && endsMs <= Date.now());
+  const isShopClosed = currentOwnerShop.status !== 'active';
+  const isTrialPlan = Boolean(shopSub?.isTrial || currentPlan?.priceMonthly === 0);
+  const paidDual = formatDualPrice(paidSales, currentOwnerShop.currency, currentOwnerShop.exchangeRate);
+  const pendingDual = formatDualPrice(pendingPaymentAmount, currentOwnerShop.currency, currentOwnerShop.exchangeRate);
 
   return (
     <div className="min-h-screen bg-[#eceffd] text-[#1e2547] flex flex-col">
@@ -510,258 +518,246 @@ export const OwnerDashboardView: React.FC = () => {
         </aside>
 
         {/* Main Content Viewport */}
-        <main className="flex-1 pb-24 lg:pb-10 max-w-6xl min-w-0">
+        <main className="flex-1 pb-24 lg:pb-10 max-w-6xl min-w-0 space-y-5">
+          {/* Top Subscription & Auto-Close Status Banner */}
+          {isShopClosed ? (
+            <div className="soft-card bg-rose-50/95 border border-rose-200 p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-100 text-rose-700">
+                  <AlertTriangle className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-sm font-bold text-rose-900">
+                    {isShopClosedByExpiry
+                      ? isKm
+                        ? 'ហាងរបស់អ្នកត្រូវបានបិទដោយស្វ័យប្រវត្តិ (គម្រោងសេវាផុតកំណត់)'
+                        : 'Your shop is auto-closed (Subscription Expired)'
+                      : isKm
+                        ? 'ហាងរបស់អ្នកត្រូវបានផ្អាកបណ្ដោះអាសន្ន'
+                        : 'Your shop is temporarily paused'}
+                  </div>
+                  <p className="mt-0.5 text-xs text-rose-800/90 leading-relaxed">
+                    {hasPendingSubReceipt
+                      ? isKm
+                        ? 'យើងបានទទួលវិក្កយបត្ររបស់អ្នក និងបានជូនដំណឹង Super Admin តាម Bot រួចហើយ។ ហាងនឹងបើកដំណើរការវិញដោយស្វ័យប្រវត្តិភ្លាមៗពេលអនុម័ត។'
+                        : 'Your receipt is submitted and Super Admin has been notified via Telegram Bot. Your shop will reopen automatically once approved.'
+                      : isKm
+                        ? 'សូមស្កេន QR បង់ប្រាក់ និងបង្ហោះវិក្កយបត្រ ដើម្បីបើកដំណើរការហាងរបស់អ្នកឡើងវិញដោយស្វ័យប្រវត្តិ។'
+                        : 'Scan the platform QR, pay, and upload your receipt to reopen your shop automatically.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('subscription')}
+                className="soft-btn-primary inline-flex items-center gap-1.5 rounded-full px-4 py-2.5 text-xs font-bold whitespace-nowrap shrink-0"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {isKm ? 'បន្តគម្រោង / បង់ប្រាក់ឥឡូវ' : 'Renew & Reopen Shop'}
+              </button>
+            </div>
+          ) : (
+            activeTab === 'dashboard' && (
+              <div className="soft-card-sm px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[#4b5378]">
+                  <span className="inline-flex items-center gap-1.5 font-bold text-emerald-700">
+                    <CheckCircle2 className="h-4 w-4" />
+                    {isKm ? 'ហាងកំពុងបើកដំណើរការ' : 'Shop Live'}
+                  </span>
+                  <span className="text-[#c7cdf0]">·</span>
+                  <span>
+                    {isKm ? 'គម្រោង៖ ' : 'Plan: '}
+                    <strong className="text-[#1e2547]">
+                      {currentPlan ? pick(currentPlan.name) : isTrialPlan ? '14-Day Free Trial' : 'Active'}
+                    </strong>
+                  </span>
+                  <span className="text-[#c7cdf0]">·</span>
+                  <span className={`inline-flex items-center gap-1 font-semibold tabular-nums ${daysRemaining <= 3 ? 'text-amber-700' : 'text-[#544ee8]'}`}>
+                    <Clock className="h-3.5 w-3.5" />
+                    {isKm ? `នៅសល់ ${daysRemaining} ថ្ងៃ` : `${daysRemaining} days left`}
+                    {shopSub ? ` (${formatDate(shopSub.endsAt)})` : ''}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('subscription')}
+                  className="soft-btn-secondary inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap"
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-[#544ee8]" />
+                  {isKm ? 'មើលគម្រោង & បង់ប្រាក់ QR' : 'Subscription & QR Pay'}
+                </button>
+              </div>
+            )
+          )}
+
           {activeTab === 'dashboard' && (
             <div className="space-y-6">
-              {/* Row 1: Reference-Styled Bento Grid */}
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-                {/* Left Column: Area Chart + Quick Action Icon Tiles + Accordion Menu */}
-                <div className="lg:col-span-4 space-y-5">
-                  <AreaLineChart
-                    headlineValue={formatDualPrice(totalSales, currentOwnerShop.currency, currentOwnerShop.exchangeRate).primary}
-                    points={[
-                      {label: 'Mon', value: 18},
-                      {label: 'Tue', value: 26},
-                      {label: 'Wed', value: 22},
-                      {label: 'Thu', value: 34},
-                      {label: 'Fri', value: 29},
-                      {label: 'Sat', value: 42},
-                      {label: 'Sun', value: Math.max(15, Math.round(totalSales))},
-                    ]}
-                  />
-
-                  <div className="grid grid-cols-3 gap-3">
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('settings')}
-                      className="soft-card-sm flex flex-col items-center justify-center py-4 gap-1.5 hover:-translate-y-0.5 transition-transform"
-                    >
-                      <span className="soft-icon-tile p-2.5">
-                        <Lock className="h-4 w-4" />
-                      </span>
-                      <span className="text-[11px] font-semibold text-[#7880a0]">Security</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('payments')}
-                      className="soft-card-sm flex flex-col items-center justify-center py-4 gap-1.5 hover:-translate-y-0.5 transition-transform"
-                    >
-                      <span className="soft-icon-tile p-2.5">
-                        <DollarSign className="h-4 w-4" />
-                      </span>
-                      <span className="text-[11px] font-semibold text-[#7880a0]">Payments</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('reports')}
-                      className="soft-card-sm flex flex-col items-center justify-center py-4 gap-1.5 hover:-translate-y-0.5 transition-transform"
-                    >
-                      <span className="soft-icon-tile p-2.5">
-                        <BarChart3 className="h-4 w-4" />
-                      </span>
-                      <span className="text-[11px] font-semibold text-[#7880a0]">Reports</span>
-                    </button>
-                  </div>
-
-                  {/* Accordion Navigation Card */}
-                  <div className="soft-card p-3 divide-y divide-[#f1f3fd]">
-                    {[
-                      {title: 'Shop Data', sub: `/shop/${currentOwnerShop.slug}`, tab: 'myShop' as OwnerTab},
-                      {title: 'Telegram Mini App QR', sub: 'Print & share shop poster', tab: 'shopLink' as OwnerTab},
-                      {title: 'Inventory Rules', sub: `${shopProducts.length} active SKUs`, tab: 'inventory' as OwnerTab},
-                      {title: 'Shipping Zones', sub: 'Delivery & pickup fees', tab: 'shipping' as OwnerTab},
-                      {title: 'Payment Statements', sub: `${shopOrders.length} total orders`, tab: 'orders' as OwnerTab},
-                    ].map((row) => (
-                      <button
-                        key={row.title}
-                        type="button"
-                        onClick={() => setActiveTab(row.tab)}
-                        className="flex w-full items-center justify-between py-3 px-2 rounded-xl hover:bg-[#f7f8ff] transition-colors text-left"
-                      >
-                        <div>
-                          <div className="text-xs text-[#7880a0]">{row.title}</div>
-                          <div className="text-sm font-bold text-[#1e2547]">{row.sub}</div>
-                        </div>
-                        <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[#5b5fef] text-white shadow-sm">
-                          <ChevronRight className="h-4 w-4" />
-                        </span>
-                      </button>
-                    ))}
-                  </div>
+              {/* Clear Bilingual Page Heading & Primary Actions */}
+              <div className="flex flex-wrap items-end justify-between gap-4">
+                <div className="min-w-0">
+                  <h1 className="text-2xl font-extrabold tracking-tight text-[#1e2547] truncate">
+                    {pick(currentOwnerShop.name)}
+                  </h1>
+                  <p className="mt-1 text-xs text-[#6c7496]">
+                    {isKm
+                      ? `ទិដ្ឋភាពសង្ខេបហាង · តំណហាង /shop/${currentOwnerShop.slug} · អត្រាប្ដូរប្រាក់ 1 USD = ${currentOwnerShop.exchangeRate.toLocaleString()} ៛`
+                      : `Shop Overview · /shop/${currentOwnerShop.slug} · Exchange Rate 1 USD = ${currentOwnerShop.exchangeRate.toLocaleString()} ៛`}
+                  </p>
                 </div>
-
-                {/* Center Column: Sparklines + Gradient Shop Card + Interactive Sliders */}
-                <div className="lg:col-span-5 space-y-5">
-                  <div className="grid grid-cols-2 gap-4">
-                    <SparklineCard
-                      title="Sales / Week"
-                      value={formatDualPrice(totalSales, currentOwnerShop.currency, currentOwnerShop.exchangeRate).primary}
-                      subValue={formatDualPrice(totalSales, currentOwnerShop.currency, currentOwnerShop.exchangeRate).secondary}
-                      points={[12, 19, 15, 28, 22, 34]}
-                      idSuffix="week"
-                    />
-                    <SparklineCard
-                      title="Avg Order"
-                      value={formatDualPrice(
-                        shopOrders.length ? totalSales / shopOrders.length : 0,
-                        currentOwnerShop.currency,
-                        currentOwnerShop.exchangeRate,
-                      ).primary}
-                      subValue={`${shopOrders.length} orders`}
-                      points={[16, 14, 24, 20, 29, 27]}
-                      idSuffix="month"
-                    />
-                  </div>
-
-                  {/* Floating Vertical Quick Rail + Gradient Shop Card */}
-                  <div className="flex gap-3 items-stretch">
-                    <div className="hidden sm:flex soft-card-sm flex-col items-center justify-between py-4 px-2 gap-3">
-                      <button type="button" onClick={() => setActiveTab('dashboard')} className="soft-icon-tile p-2" aria-label="Home">
-                        <Home className="h-4 w-4" />
-                      </button>
-                      <button type="button" onClick={() => setActiveTab('reports')} className="soft-icon-tile p-2" aria-label="Analytics">
-                        <BarChart3 className="h-4 w-4" />
-                      </button>
-                      <button type="button" onClick={() => setActiveTab('orders')} className="soft-icon-tile p-2" aria-label="Orders">
-                        <Bell className="h-4 w-4" />
-                      </button>
-                      <button type="button" onClick={() => setActiveTab('products')} className="soft-icon-tile p-2" aria-label="Search Products">
-                        <Search className="h-4 w-4" />
-                      </button>
-                    </div>
-
-                    <div className="flex-1">
-                      <GradientShopCard
-                        title={currentOwnerShop.paymentQrBankName}
-                        codeText={`/${currentOwnerShop.slug}`}
-                        holderName={currentOwnerShop.paymentQrAccountName}
-                        rightLabel={currentOwnerShop.currency}
-                        rightSubLabel={`1 USD = ${currentOwnerShop.exchangeRate} ៛`}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Interactive Shop Limit Sliders Card */}
-                  <div className="soft-card p-5 space-y-4">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <SoftSlider
-                        label="Monthly Sales Goal"
-                        valueLabel={`$${goalTarget}`}
-                        min={100}
-                        max={2000}
-                        step={50}
-                        value={goalTarget}
-                        onChange={setGoalTarget}
-                      />
-                      <SoftSlider
-                        label="Low Stock Alert"
-                        valueLabel={`${lowStockThresholdSlider} pcs`}
-                        min={1}
-                        max={50}
-                        value={lowStockThresholdSlider}
-                        onChange={setLowStockThresholdSlider}
-                      />
-                    </div>
-                    <div className="flex items-center justify-between pt-2">
-                      <span className="text-xs text-[#7880a0]">
-                        Exchange Rate: <strong className="text-[#1e2547] tabular-nums">{currentOwnerShop.exchangeRate} KHR</strong>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateShop(currentOwnerShop.id, {
-                            exchangeRate: currentOwnerShop.exchangeRate === 4100 ? 4050 : 4100,
-                          })
-                        }
-                        className="soft-btn-secondary rounded-full px-4 py-1.5 text-xs font-semibold"
-                      >
-                        Toggle 4050/4100 ៛
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Right Column: Verified Income / Pending + Balance Card + Donut Ring */}
-                <div className="lg:col-span-3 space-y-5">
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="soft-card-sm p-3.5 flex items-center gap-2.5">
-                      <span className="soft-icon-tile p-2">
-                        <ArrowUpRight className="h-4 w-4" />
-                      </span>
-                      <div className="min-w-0">
-                        <div className="text-[10px] text-[#7880a0]">Paid</div>
-                        <div className="text-xs font-bold tabular-nums text-[#1e2547] truncate">
-                          ${paidSales.toFixed(0)}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="soft-card-sm p-3.5 flex items-center gap-2.5">
-                      <span className="soft-icon-tile-solid p-2">
-                        <ArrowDownLeft className="h-4 w-4" />
-                      </span>
-                      <div className="min-w-0">
-                        <div className="text-[10px] text-[#7880a0]">Pending</div>
-                        <div className="text-xs font-bold tabular-nums text-[#1e2547] truncate">
-                          ${pendingSales.toFixed(0)}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Card Balance Equivalent */}
-                  <div className="soft-card p-5 text-center relative">
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('settings')}
-                      aria-label="Shop settings"
-                      className="absolute right-4 top-4 text-[#7880a0] hover:text-[#544ee8]"
-                    >
-                      <Settings className="h-4 w-4" />
-                    </button>
-                    <div className="text-xs font-medium text-[#7880a0]">Verified Shop Balance</div>
-                    <div className="mt-1.5 text-2xl font-bold tabular-nums text-[#1e2547]">
-                      {formatDualPrice(paidSales, currentOwnerShop.currency, currentOwnerShop.exchangeRate).primary}
-                    </div>
-                    <div className="mt-3 flex items-center gap-3">
-                      <div className="flex-1 h-3 rounded-full bg-[#e4e7fa] overflow-hidden">
-                        <div
-                          className="h-full rounded-full bg-gradient-to-r from-[#6d6af8] to-[#4e47e5]"
-                          style={{width: `${fulfillmentPct}%`}}
-                        />
-                      </div>
-                      <span className="text-xs font-bold tabular-nums text-[#1e2547]">{fulfillmentPct}%</span>
-                    </div>
-                    <div className="mt-1 text-[10px] text-[#8d95b5] text-left">Orders processed</div>
-                  </div>
-
-                  <RadialRingGauge
-                    title="Monthly Sales Goal"
-                    subtitle="Target Progress"
-                    centerPrimary={`$${totalSales.toFixed(0)}`}
-                    centerSecondary={`of $${goalTarget}`}
-                    percent={goalPct}
-                  />
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('products')}
+                    className="soft-btn-primary inline-flex items-center gap-1.5 rounded-full px-4 py-2.5 text-xs font-bold"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    {isKm ? 'បន្ថែមទំនិញថ្មី' : 'Add Product'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('shopLink')}
+                    className="soft-btn-secondary inline-flex items-center gap-1.5 rounded-full px-4 py-2.5 text-xs font-semibold"
+                  >
+                    <QrCode className="h-3.5 w-3.5 text-[#544ee8]" />
+                    {isKm ? 'QR និងតំណហាង' : 'Shop QR & Link'}
+                  </button>
                 </div>
               </div>
 
-              {/* Row 2: Recent Orders & Top Products */}
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-                <div className="lg:col-span-2 soft-card p-5">
-                  <div className="flex items-center justify-between mb-4">
-                    <h2 className="text-sm font-bold text-[#1e2547]">Recent Orders</h2>
+              {/* 4-Column Clean KPI Strip (Real Data Only, Tabular Numerals) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('orders')}
+                  className="soft-card p-5 text-left transition-transform hover:-translate-y-0.5"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-[#6c7496]">
+                      {isKm ? 'ការបញ្ជាទិញសរុប' : 'Total Orders'}
+                    </span>
+                    <ShoppingCart className="h-4 w-4 text-[#544ee8]" />
+                  </div>
+                  <div className="mt-2.5 text-2xl font-extrabold tabular-nums text-[#1e2547]">
+                    {validOrders.length}
+                  </div>
+                  <div className="mt-1 text-xs text-[#7880a0] tabular-nums">
+                    {pendingOrdersCount > 0
+                      ? isKm
+                        ? `${pendingOrdersCount} កំពុងរង់ចាំបញ្ជាក់`
+                        : `${pendingOrdersCount} pending confirmation`
+                      : isKm
+                        ? 'គ្មានការបញ្ជាទិញកំពុងរង់ចាំ'
+                        : 'All orders up to date'}
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('reports')}
+                  className="soft-card p-5 text-left transition-transform hover:-translate-y-0.5"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-[#6c7496]">
+                      {isKm ? 'ចំណូលបានទូទាត់' : 'Paid Revenue'}
+                    </span>
+                    <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                  </div>
+                  <div className="mt-2.5 text-2xl font-extrabold tabular-nums text-[#1e2547]">
+                    {paidDual.primary}
+                  </div>
+                  <div className="mt-1 text-xs text-[#7880a0] tabular-nums">{paidDual.secondary}</div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('payments')}
+                  className="soft-card p-5 text-left transition-transform hover:-translate-y-0.5"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-[#6c7496]">
+                      {isKm ? 'រង់ចាំផ្ទៀងផ្ទាត់ប្រាក់' : 'Pending Payments'}
+                    </span>
+                    <CreditCard className="h-4 w-4 text-amber-600" />
+                  </div>
+                  <div className="mt-2.5 text-2xl font-extrabold tabular-nums text-[#1e2547]">
+                    {pendingDual.primary}
+                  </div>
+                  <div className="mt-1 text-xs text-amber-700 font-medium tabular-nums">
+                    {isKm
+                      ? `${pendingVerificationOrders.length} វិក្កយបត្រ QR រង់ចាំពិនិត្យ`
+                      : `${pendingVerificationOrders.length} QR receipts to verify`}
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('inventory')}
+                  className="soft-card p-5 text-left transition-transform hover:-translate-y-0.5"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-[#6c7496]">
+                      {isKm ? 'ទំនិញ និងស្តុក' : 'Products & Stock'}
+                    </span>
+                    <Package className="h-4 w-4 text-[#544ee8]" />
+                  </div>
+                  <div className="mt-2.5 text-2xl font-extrabold tabular-nums text-[#1e2547]">
+                    {shopProducts.length}
+                  </div>
+                  <div className={`mt-1 text-xs tabular-nums ${lowStockCount > 0 ? 'text-amber-700 font-medium' : 'text-[#7880a0]'}`}>
+                    {lowStockCount > 0
+                      ? isKm
+                        ? `${lowStockCount} មុខជិតអស់ស្តុក`
+                        : `${lowStockCount} low stock items`
+                      : isKm
+                        ? 'ស្តុកទំនិញគ្រប់គ្រាន់'
+                        : 'Stock levels healthy'}
+                  </div>
+                </button>
+              </div>
+
+              {/* 2-Column Balanced Workspace: Recent Orders + Quick Actions & Top Products */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                {/* Left 8 cols: Recent Orders */}
+                <div className="lg:col-span-8 soft-card p-5">
+                  <div className="flex items-center justify-between pb-3 border-b border-[#eef0ff]">
+                    <div>
+                      <h2 className="text-sm font-bold text-[#1e2547]">
+                        {isKm ? 'ការបញ្ជាទិញថ្មីៗ' : 'Recent Orders'}
+                      </h2>
+                      <p className="text-[11px] text-[#7880a0]">
+                        {isKm
+                          ? 'តាមដានស្ថានភាពបញ្ជាទិញ និងផ្ញើតំណបង់ប្រាក់ទៅអតិថិជន'
+                          : 'Track order status and send direct payment links to customers'}
+                      </p>
+                    </div>
                     <button
                       type="button"
                       onClick={() => setActiveTab('orders')}
-                      className="text-xs font-semibold text-[#544ee8] hover:underline"
+                      className="text-xs font-semibold text-[#544ee8] hover:underline whitespace-nowrap"
                     >
-                      View all
+                      {isKm ? 'មើលទាំងអស់ →' : 'View all →'}
                     </button>
                   </div>
+
                   {shopOrders.length === 0 ? (
-                    <p className="text-xs text-[#7880a0]">No orders yet.</p>
+                    <div className="py-10 text-center space-y-3">
+                      <p className="text-xs text-[#7880a0]">
+                        {isKm
+                          ? 'មិនទាន់មានការបញ្ជាទិញនៅឡើយទេ។ ចែករំលែក QR ឬតំណហាងរបស់អ្នកដើម្បីចាប់ផ្ដើមលក់!'
+                          : 'No orders yet. Share your shop QR or link to start receiving orders.'}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('shopLink')}
+                        className="soft-btn-secondary inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold"
+                      >
+                        <QrCode className="h-3.5 w-3.5 text-[#544ee8]" />
+                        {isKm ? 'យកតំណហាង & QR' : 'Get Shop Link & QR'}
+                      </button>
+                    </div>
                   ) : (
                     <div className="divide-y divide-[#eef0ff] text-xs">
-                      {shopOrders.slice(0, 5).map((o) => {
+                      {shopOrders.slice(0, 6).map((o) => {
                         const payUrl = buildOrderShareUrl(
                           currentOwnerShop.slug,
                           o.orderNumber,
@@ -770,13 +766,19 @@ export const OwnerDashboardView: React.FC = () => {
                         );
                         const tgMsg = buildCustomerPaymentTelegramMessage(currentOwnerShop, o, payUrl);
                         const tgHref = sanitizeSafeHref(buildCustomerTelegramSendHref(o.customerTelegram, payUrl, tgMsg));
+                        const orderDual = formatDualPrice(o.total, currentOwnerShop.currency, currentOwnerShop.exchangeRate);
                         return (
-                          <div key={o.id} className="flex flex-wrap items-center justify-between gap-2 py-3">
-                            <div>
-                              <span className="font-mono font-bold text-[#1e2547]">{o.orderNumber}</span>
-                              <span className="ml-2 text-[#7880a0]">{o.customerName} · {formatDate(o.createdAt)}</span>
+                          <div key={o.id} className="flex flex-wrap items-center justify-between gap-3 py-3.5">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono font-bold text-[#1e2547]">{o.orderNumber}</span>
+                                <span className="font-semibold text-[#4b5378] truncate">{o.customerName}</span>
+                              </div>
+                              <div className="mt-0.5 text-[11px] text-[#7880a0] tabular-nums">
+                                {formatDate(o.createdAt)} · {o.items.length} {isKm ? 'មុខ' : 'items'} · {o.paymentMethod}
+                              </div>
                             </div>
-                            <div className="flex items-center gap-2.5 tabular-nums">
+                            <div className="flex flex-wrap items-center gap-2.5 tabular-nums">
                               {tgHref && (
                                 <a
                                   href={tgHref}
@@ -786,17 +788,26 @@ export const OwnerDashboardView: React.FC = () => {
                                     navigator.clipboard?.writeText(tgMsg);
                                     void markOrderTelegramSent(o.id);
                                   }}
-                                  title="Send direct payment link & item summary via Telegram"
                                   className="soft-btn-secondary inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold"
                                 >
                                   <Send className="h-3 w-3 text-[#544ee8]" />
-                                  <span>{o.telegramDispatchAt ? 'Resend TG' : 'Telegram Link'}</span>
+                                  <span>{isKm ? 'ផ្ញើ Telegram' : 'Send TG'}</span>
                                 </a>
                               )}
-                              <StatusLabel tone={o.status === 'Delivered' ? 'emerald' : 'amber'} label={o.status} />
-                              <span className="font-bold text-[#1e2547]">
-                                {formatDualPrice(o.total, currentOwnerShop.currency, currentOwnerShop.exchangeRate).primary}
-                              </span>
+                              <StatusLabel
+                                tone={
+                                  o.status === 'Delivered'
+                                    ? 'emerald'
+                                    : o.status === 'Cancelled'
+                                      ? 'red'
+                                      : 'amber'
+                                }
+                                label={o.status}
+                              />
+                              <div className="text-right min-w-[74px]">
+                                <div className="font-bold text-[#1e2547]">{orderDual.primary}</div>
+                                <div className="text-[10px] text-[#7880a0]">{o.paymentStatus}</div>
+                              </div>
                             </div>
                           </div>
                         );
@@ -805,22 +816,78 @@ export const OwnerDashboardView: React.FC = () => {
                   )}
                 </div>
 
-                <div className="soft-card p-5">
-                  <h2 className="text-sm font-bold text-[#1e2547] mb-4">Top Selling Products</h2>
-                  {topProducts.length === 0 ? (
-                    <p className="text-xs text-[#7880a0]">Sales breakdown populates once orders are placed.</p>
-                  ) : (
-                    <div className="space-y-3 text-xs">
-                      {topProducts.map((tp) => (
-                        <div key={tp.name} className="flex items-center justify-between">
-                          <span className="font-semibold text-[#1e2547] truncate pr-2">{tp.name}</span>
-                          <span className="tabular-nums font-bold text-[#544ee8] shrink-0">
-                            {tp.qty} sold · ${tp.rev.toFixed(2)}
-                          </span>
-                        </div>
+                {/* Right 4 cols: Quick Actions + Top Selling Products */}
+                <div className="lg:col-span-4 space-y-5">
+                  <div className="soft-card p-5">
+                    <h2 className="text-sm font-bold text-[#1e2547] mb-3">
+                      {isKm ? 'សកម្មភាពរហ័ស' : 'Quick Actions'}
+                    </h2>
+                    <div className="divide-y divide-[#f1f3fd] text-xs">
+                      {[
+                        {
+                          title: isKm ? 'គ្រប់គ្រងទំនិញ និងតម្លៃ' : 'Manage Products & Prices',
+                          sub: isKm ? `${shopProducts.length} មុខទំនិញ` : `${shopProducts.length} active products`,
+                          tab: 'products' as OwnerTab,
+                        },
+                        {
+                          title: isKm ? 'ពិនិត្យវិក្កយបត្រ QR អតិថិជន' : 'Verify Customer QR Receipts',
+                          sub: isKm
+                            ? `${pendingVerificationOrders.length} រង់ចាំអនុម័ត`
+                            : `${pendingVerificationOrders.length} awaiting review`,
+                          tab: 'payments' as OwnerTab,
+                        },
+                        {
+                          title: isKm ? 'បន្តគម្រោង & បង់ប្រាក់ QR ទៅ Admin' : 'Subscription & Platform QR Pay',
+                          sub: isKm
+                            ? `នៅសល់ ${daysRemaining} ថ្ងៃ · ${currentPlan ? pick(currentPlan.name) : ''}`
+                            : `${daysRemaining} days left · ${currentPlan ? pick(currentPlan.name) : ''}`,
+                          tab: 'subscription' as OwnerTab,
+                        },
+                        {
+                          title: isKm ? 'កែព័ត៌មានហាង & QR ទទួលប្រាក់' : 'Edit Shop Profile & Your Bank QR',
+                          sub: currentOwnerShop.paymentQrBankName,
+                          tab: 'settings' as OwnerTab,
+                        },
+                      ].map((item) => (
+                        <button
+                          key={item.tab}
+                          type="button"
+                          onClick={() => setActiveTab(item.tab)}
+                          className="flex w-full items-center justify-between gap-2 py-3 text-left hover:text-[#544ee8] transition-colors"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-bold text-[#1e2547] truncate">{item.title}</div>
+                            <div className="mt-0.5 text-[11px] text-[#7880a0] truncate">{item.sub}</div>
+                          </div>
+                          <ChevronRight className="h-4 w-4 shrink-0 text-[#7880a0]" />
+                        </button>
                       ))}
                     </div>
-                  )}
+                  </div>
+
+                  <div className="soft-card p-5">
+                    <h2 className="text-sm font-bold text-[#1e2547] mb-3">
+                      {isKm ? 'ទំនិញលក់ដាច់បំផុត' : 'Top Selling Products'}
+                    </h2>
+                    {topProducts.length === 0 ? (
+                      <p className="text-xs text-[#7880a0]">
+                        {isKm
+                          ? 'ទិន្នន័យនឹងបង្ហាញនៅពេលមានអតិថិជនបញ្ជាទិញ។'
+                          : 'Sales breakdown appears once orders are placed.'}
+                      </p>
+                    ) : (
+                      <div className="space-y-3 text-xs">
+                        {topProducts.map((tp) => (
+                          <div key={tp.name} className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-[#1e2547] truncate">{tp.name}</span>
+                            <span className="tabular-nums font-bold text-[#544ee8] shrink-0">
+                              {tp.qty} {isKm ? 'ដង' : 'sold'} · ${tp.rev.toFixed(2)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
