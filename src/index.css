@@ -1,0 +1,128 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', 'Noto Sans Khmer', system-ui, sans-serif;
+    --font-sans: 'DM Sans', 'Noto Sans Khmer', system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    --ui-canvas: #eceffd;
+    --ui-surface: #ffffff;
+    --ui-ink: #1e2547;
+    --ui-muted: #7880a0;
+    --ui-indigo: #5b5fef;
+    --ui-indigo-deep: #4640de;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--ui-canvas);
+    color: var(--ui-ink);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  [lang="km"] body,
+  .khmer-text {
+    line-height: 1.72;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+/* Soft Lavender-Indigo Card & Control Primitives */
+.soft-card {
+  background-color: #ffffff;
+  border-radius: 1.25rem;
+  box-shadow: 0 14px 34px -10px rgba(79, 70, 229, 0.14), 0 4px 12px -4px rgba(30, 37, 71, 0.05);
+}
+
+.soft-card-sm {
+  background-color: #ffffff;
+  border-radius: 1rem;
+  box-shadow: 0 10px 26px -8px rgba(79, 70, 229, 0.13), 0 2px 8px -2px rgba(30, 37, 71, 0.04);
+}
+
+.soft-btn-primary {
+  background: linear-gradient(135deg, #6d6af8 0%, #4e47e5 100%);
+  color: #ffffff;
+  box-shadow: 0 10px 22px -6px rgba(78, 71, 229, 0.45);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 150ms ease, filter 150ms ease;
+}
+
+.soft-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.04);
+  transform: translateY(-1px);
+  box-shadow: 0 14px 26px -6px rgba(78, 71, 229, 0.55);
+}
+
+.soft-btn-secondary {
+  background-color: #f4f6ff;
+  color: #5b5fef;
+  box-shadow: 0 6px 16px -6px rgba(79, 70, 229, 0.14);
+  transition: background-color 150ms ease, transform 150ms ease;
+}
+
+.soft-btn-secondary:hover:not(:disabled) {
+  background-color: #eaedff;
+}
+
+.soft-icon-tile {
+  background-color: #eef0ff;
+  color: #5b5fef;
+  border-radius: 0.75rem;
+}
+
+.soft-icon-tile-solid {
+  background: linear-gradient(135deg, #6f6df9 0%, #4d47e5 100%);
+  color: #ffffff;
+  border-radius: 0.75rem;
+  box-shadow: 0 8px 18px -5px rgba(79, 70, 229, 0.45);
+}
+
+/* Custom Soft-Indigo Range Slider */
+input[type="range"].soft-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 9999px;
+  background: #e1e5fb;
+  outline: none;
+}
+
+input[type="range"].soft-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #544ee8;
+  border: 4px solid #ffffff;
+  box-shadow: 0 0 0 3px rgba(91, 95, 239, 0.2), 0 4px 10px rgba(79, 70, 229, 0.35);
+  cursor: pointer;
+}
+
+input[type="range"].soft-slider::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #544ee8;
+  border: 4px solid #ffffff;
+  box-shadow: 0 0 0 3px rgba(91, 95, 239, 0.2), 0 4px 10px rgba(79, 70, 229, 0.35);
+  cursor: pointer;
+}

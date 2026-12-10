@@ -1,0 +1,818 @@
+import React, {useEffect, useMemo, useState} from 'react';
+import {Copy, ExternalLink, Plus, QrCode, Trash2, Upload} from 'lucide-react';
+import {QRCodeSVG} from 'qrcode.react';
+import {EmptyState, StatusLabel} from '../../components/common/UIPrimitives';
+import {useTranslation} from '../../i18n';
+import {normalizeAdminLink} from '../../lib/orderLink';
+import {useApp} from '../../stores/AppContext';
+import type {Shop, StockMovement} from '../../types';
+
+export const OwnerCategoriesModule: React.FC<{shop: Shop}> = ({shop}) => {
+  const {pick} = useTranslation();
+  const {categories, saveCategory, deleteCategory} = useApp();
+  const [nameKm, setNameKm] = useState('');
+  const [nameEn, setNameEn] = useState('');
+  const shopCategories = categories.filter((c) => c.shopId === shop.id);
+
+  const handleAdd = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!nameKm.trim() || !nameEn.trim()) return;
+    saveCategory({
+      id: `cat-${Date.now()}`,
+      shopId: shop.id,
+      name: {km: nameKm.trim(), en: nameEn.trim()},
+      sortOrder: shopCategories.length + 1,
+      active: true,
+    });
+    setNameKm('');
+    setNameEn('');
+  };
+
+  return (
+    <div className="space-y-6">
+      <h2 className="text-xl font-bold text-[#1e2547]">Categories</h2>
+      <form onSubmit={handleAdd} className="soft-card grid grid-cols-1 sm:grid-cols-3 gap-3 p-4">
+        <input value={nameKm} onChange={(e) => setNameKm(e.target.value)} placeholder="Category Name (Khmer)" className="rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" required />
+        <input value={nameEn} onChange={(e) => setNameEn(e.target.value)} placeholder="Category Name (English)" className="rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" required />
+        <button type="submit" className="soft-btn-primary inline-flex items-center justify-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold">
+          <Plus className="h-3.5 w-3.5" /> Add Category
+        </button>
+      </form>
+      <div className="soft-card divide-y divide-[#eef0ff]">
+        {shopCategories.map((c) => (
+          <div key={c.id} className="flex items-center justify-between px-4 py-3.5 text-sm">
+            <div>
+              <span className="font-bold text-[#1e2547]">{pick(c.name)}</span>
+              <span className="ml-2 text-xs text-[#8d95b5]">({c.name.km} / {c.name.en})</span>
+            </div>
+            <button type="button" onClick={() => deleteCategory(c.id)} className="text-[#8d95b5] hover:text-rose-600">
+              <Trash2 className="h-4 w-4" />
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+export const OwnerInventoryModule: React.FC<{shop: Shop}> = ({shop}) => {
+  const {pick, formatDate} = useTranslation();
+  const {products, stockMovements, adjustStock, isOnline, pushToast} = useApp();
+  const [selectedProdId, setSelectedProdId] = useState('');
+  const [delta, setDelta] = useState(5);
+  const [reason, setReason] = useState('Restock batch');
+
+  const shopProducts = useMemo(() => products.filter((p) => p.shopId === shop.id), [products, shop.id]);
+  const shopMovements = useMemo(
+    () => stockMovements.filter((m) => m.shopId === shop.id),
+    [stockMovements, shop.id],
+  );
+
+  const handleAdjust = (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetId = selectedProdId || shopProducts[0]?.id;
+    if (!targetId) return;
+    const mType: StockMovement['movementType'] = delta >= 0 ? 'adjustment_in' : 'adjustment_out';
+    const res = adjustStock({
+      shopId: shop.id,
+      productId: targetId,
+      delta,
+      movementType: mType,
+      reference: reason || 'Manual Adjustment',
+    });
+    if (!res.ok) pushToast('error', res.error || 'Adjustment blocked.');
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h2 className="text-xl font-bold text-[#1e2547]">Inventory & Stock Movements</h2>
+        <p className="text-xs text-[#7880a0]">
+          Server-authoritative stock ledger · Prevents accidental negative inventory · Requires online connection
+        </p>
+      </div>
+
+      <form onSubmit={handleAdjust} className="soft-card grid grid-cols-1 sm:grid-cols-4 gap-3 p-4">
+        <select
+          value={selectedProdId || shopProducts[0]?.id || ''}
+          onChange={(e) => setSelectedProdId(e.target.value)}
+          className="rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
+        >
+          {shopProducts.map((p) => (
+            <option key={p.id} value={p.id}>
+              {pick(p.name)} (Stock: {p.stock})
+            </option>
+          ))}
+        </select>
+        <input
+          type="number"
+          value={delta}
+          onChange={(e) => setDelta(Number(e.target.value))}
+          placeholder="Qty (+ / -)"
+          className="rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm tabular-nums text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
+        />
+        <input
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
+          placeholder="Reference / Note"
+          className="rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
+        />
+        <button
+          type="submit"
+          disabled={!isOnline}
+          className="soft-btn-primary rounded-full px-4 py-2 text-xs font-semibold disabled:opacity-40"
+        >
+          Apply Stock Change
+        </button>
+      </form>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="soft-card overflow-hidden">
+          <div className="border-b border-[#eef0ff] px-5 py-3.5 text-sm font-bold text-[#1e2547]">
+            Current Stock & Alerts
+          </div>
+          <div className="divide-y divide-[#eef0ff]">
+            {shopProducts.map((p) => (
+              <div key={p.id} className="flex items-center justify-between px-5 py-3.5 text-sm">
+                <div>
+                  <div className="font-bold text-[#1e2547]">{pick(p.name)}</div>
+                  <div className="text-xs text-[#7880a0]">SKU: {p.sku} · Alert ≤ {p.lowStockThreshold}</div>
+                </div>
+                <div className="text-right tabular-nums">
+                  <div className="font-bold text-[#1e2547]">{p.stock} units</div>
+                  <StatusLabel
+                    tone={p.stock === 0 ? 'red' : p.stock <= p.lowStockThreshold ? 'amber' : 'emerald'}
+                    label={p.stock === 0 ? 'Out of Stock' : p.stock <= p.lowStockThreshold ? 'Low Stock' : 'Healthy'}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="soft-card overflow-hidden">
+          <div className="border-b border-[#eef0ff] px-5 py-3.5 text-sm font-bold text-[#1e2547]">
+            Stock Movement Audit Ledger
+          </div>
+          <div className="divide-y divide-[#eef0ff] max-h-96 overflow-y-auto">
+            {shopMovements.map((m) => (
+              <div key={m.id} className="flex items-center justify-between px-5 py-3.5 text-xs">
+                <div>
+                  <div className="font-bold text-[#1e2547]">{m.productName}</div>
+                  <div className="text-[#7880a0]">
+                    {m.movementType} · Ref: {m.reference} · By {m.createdBy}
+                  </div>
+                  <div className="text-[#8d95b5]">{formatDate(m.createdAt)}</div>
+                </div>
+                <span className={`font-mono font-bold tabular-nums ${m.quantity >= 0 ? 'text-[#544ee8]' : 'text-rose-600'}`}>
+                  {m.quantity >= 0 ? `+${m.quantity}` : m.quantity}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const OwnerCustomersModule: React.FC<{shop: Shop}> = ({shop}) => {
+  const app = useApp();
+  const i18n = useTranslation();
+  const list = app.customers.filter((c) => c.shopId === shop.id);
+
+  return (
+    <div className="space-y-6">
+      <h2 className="text-xl font-bold text-[#1e2547]">Customers</h2>
+      {list.length === 0 ? (
+        <EmptyState title="No customers yet" description="Customers who place guest orders appear here automatically." />
+      ) : (
+        <div className="soft-card overflow-x-auto">
+          <table className="w-full text-left text-sm">
+            <thead className="border-b border-[#eef0ff] bg-[#f7f8ff] text-xs font-bold text-[#7880a0]">
+              <tr>
+                <th className="p-3.5">Customer</th>
+                <th className="p-3.5">Phone</th>
+                <th className="p-3.5">Area</th>
+                <th className="p-3.5 text-right">Orders</th>
+                <th className="p-3.5 text-right">Total Spent</th>
+                <th className="p-3.5">Last Order</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#eef0ff]">
+              {list.map((c) => (
+                <tr key={c.id} className="hover:bg-[#f7f8ff]/80">
+                  <td className="p-3.5 font-bold text-[#1e2547]">{c.name}</td>
+                  <td className="p-3.5 font-mono text-xs text-[#7880a0]">{c.phone}</td>
+                  <td className="p-3.5 text-xs text-[#7880a0]">{c.district}, {c.province}</td>
+                  <td className="p-3.5 text-right tabular-nums font-semibold text-[#1e2547]">{c.ordersCount}</td>
+                  <td className="p-3.5 text-right font-bold tabular-nums text-[#544ee8]">
+                    {i18n.formatDualPrice(c.totalSpent, shop.currency, shop.exchangeRate).primary}
+                  </td>
+                  <td className="p-3.5 text-xs text-[#7880a0]">{i18n.formatDate(c.lastOrderAt)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export const OwnerShippingModule: React.FC<{shop: Shop}> = ({shop}) => {
+  const {shippingMethods, deliveryZones, saveDeliveryZone} = useApp();
+  const {pick} = useTranslation();
+  const [province, setProvince] = useState('Phnom Penh');
+  const [district, setDistrict] = useState('');
+  const [fee, setFee] = useState(1.5);
+
+  const methods = shippingMethods.filter((m) => m.shopId === shop.id);
+  const zones = deliveryZones.filter((z) => z.shopId === shop.id);
+
+  const addZone = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!district.trim()) return;
+    saveDeliveryZone({
+      id: `dz-${Date.now()}`,
+      shopId: shop.id,
+      province,
+      district: district.trim(),
+      fee,
+      estimatedTime: 'Same day',
+      active: true,
+    });
+    setDistrict('');
+  };
+
+  return (
+    <div className="space-y-6">
+      <h2 className="text-xl font-bold text-[#1e2547]">Shipping Methods & Delivery Zones</h2>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        <div className="soft-card p-5 space-y-3">
+          <h3 className="text-sm font-bold text-[#1e2547]">Active Shipping Methods</h3>
+          {methods.map((m) => (
+            <div key={m.id} className="flex items-center justify-between rounded-2xl bg-[#f4f6ff] p-3.5 text-xs">
+              <div>
+                <div className="font-bold text-[#1e2547]">{pick(m.name)}</div>
+                <div className="text-[#7880a0]">{m.notes}</div>
+              </div>
+              <span className="font-mono font-bold tabular-nums text-[#544ee8]">${m.baseFee.toFixed(2)}</span>
+            </div>
+          ))}
+        </div>
+
+        <div className="soft-card p-5 space-y-3">
+          <h3 className="text-sm font-bold text-[#1e2547]">Delivery Zones</h3>
+          <form onSubmit={addZone} className="grid grid-cols-3 gap-2">
+            <input value={province} onChange={(e) => setProvince(e.target.value)} placeholder="Province" className="rounded-xl bg-[#f4f6ff] px-2.5 py-2 text-xs text-[#1e2547] focus:outline-none" />
+            <input value={district} onChange={(e) => setDistrict(e.target.value)} placeholder="District" className="rounded-xl bg-[#f4f6ff] px-2.5 py-2 text-xs text-[#1e2547] focus:outline-none" />
+            <div className="flex gap-1.5">
+              <input type="number" step="0.25" value={fee} onChange={(e) => setFee(Number(e.target.value))} className="w-16 rounded-xl bg-[#f4f6ff] px-2 py-2 text-xs tabular-nums text-[#1e2547] focus:outline-none" />
+              <button type="submit" className="soft-btn-primary flex-1 rounded-full px-3 py-1.5 text-xs font-semibold">Add</button>
+            </div>
+          </form>
+          <div className="divide-y divide-[#eef0ff] text-xs">
+            {zones.map((z) => (
+              <div key={z.id} className="flex items-center justify-between py-2.5">
+                <span className="text-[#4b5378]">{z.district}, {z.province} · {z.estimatedTime}</span>
+                <span className="font-mono font-bold tabular-nums text-[#1e2547]">${z.fee.toFixed(2)}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const OwnerMarketingModule: React.FC<{shop: Shop; mode: 'coupons' | 'banners'}> = ({shop, mode}) => {
+  const {coupons, banners, saveCoupon, saveBanner} = useApp();
+  const {pick} = useTranslation();
+  const [code, setCode] = useState('');
+  const [val, setVal] = useState(10);
+  const [type, setType] = useState<'percentage' | 'fixed'>('percentage');
+
+  const [bannerTitle, setBannerTitle] = useState('');
+
+  if (mode === 'coupons') {
+    const list = coupons.filter((c) => c.shopId === shop.id);
+    return (
+      <div className="space-y-6">
+        <h2 className="text-xl font-bold text-[#1e2547]">Coupons & Discount Codes</h2>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!code.trim()) return;
+            saveCoupon({
+              id: `cp-${Date.now()}`,
+              shopId: shop.id,
+              code: code.trim().toUpperCase(),
+              discountType: type,
+              discountValue: val,
+              minOrderAmount: 5,
+              maxUses: 100,
+              usedCount: 0,
+              expiresAt: '2027-12-31T23:59:59Z',
+              active: true,
+            });
+            setCode('');
+          }}
+          className="soft-card grid grid-cols-1 sm:grid-cols-4 gap-3 p-4"
+        >
+          <input value={code} onChange={(e) => setCode(e.target.value)} placeholder="COUPON CODE" className="rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm font-mono uppercase text-[#1e2547] focus:outline-none" />
+          <select value={type} onChange={(e) => setType(e.target.value as 'percentage' | 'fixed')} className="rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm text-[#1e2547] focus:outline-none">
+            <option value="percentage">Percentage (%)</option>
+            <option value="fixed">Fixed USD ($)</option>
+          </select>
+          <input type="number" value={val} onChange={(e) => setVal(Number(e.target.value))} className="rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm tabular-nums text-[#1e2547] focus:outline-none" />
+          <button type="submit" className="soft-btn-primary rounded-full px-4 py-2 text-xs font-semibold">Create Coupon</button>
+        </form>
+        <div className="soft-card divide-y divide-[#eef0ff]">
+          {list.map((c) => (
+            <div key={c.id} className="flex items-center justify-between p-4 text-sm">
+              <div>
+                <span className="font-mono font-bold text-[#1e2547]">{c.code}</span>
+                <span className="ml-3 text-xs text-[#7880a0]">
+                  {c.discountType === 'percentage' ? `${c.discountValue}% off` : `$${c.discountValue} off`} · Min ${c.minOrderAmount}
+                </span>
+              </div>
+              <span className="text-xs font-semibold tabular-nums text-[#544ee8]">{c.usedCount} / {c.maxUses} used</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  const shopBanners = banners.filter((b) => b.shopId === shop.id);
+  return (
+    <div className="space-y-6">
+      <h2 className="text-xl font-bold text-[#1e2547]">Promotional Banners</h2>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!bannerTitle.trim()) return;
+          saveBanner({
+            id: `ban-${Date.now()}`,
+            shopId: shop.id,
+            title: {km: bannerTitle.trim(), en: bannerTitle.trim()},
+            subtitle: {km: 'ប្រូម៉ូសិនពិសេសប្រចាំសប្តាហ៍', en: 'Limited seasonal shop promotion'},
+            imageUrl: '/src/assets/images/shop_banner_coffee_1796879853773.jpg',
+            ctaLabel: {km: 'ទិញឥឡូវ', en: 'Shop Now'},
+            active: true,
+            sortOrder: shopBanners.length + 1,
+          });
+          setBannerTitle('');
+        }}
+        className="soft-card flex gap-3 p-4"
+      >
+        <input value={bannerTitle} onChange={(e) => setBannerTitle(e.target.value)} placeholder="New banner headline..." className="flex-1 rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm text-[#1e2547] focus:outline-none" />
+        <button type="submit" className="soft-btn-primary rounded-full px-5 py-2 text-xs font-semibold">Add Banner</button>
+      </form>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {shopBanners.map((b) => (
+          <div key={b.id} className="soft-card p-5">
+            <div className="text-sm font-bold text-[#1e2547]">{pick(b.title)}</div>
+            <div className="mt-1 text-xs text-[#7880a0]">{pick(b.subtitle)}</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+export const OwnerReportsAndLinkModule: React.FC<{
+  shop: Shop;
+  section: 'reports' | 'shopLink' | 'subscription' | 'settings' | 'myShop' | 'support';
+}> = ({shop, section}) => {
+  const {
+    orders,
+    products,
+    plans,
+    subscriptions,
+    platformPayments,
+    tickets,
+    updateShop,
+    submitSubscriptionPayment,
+    addSupportTicket,
+    setActiveStoreSlug,
+    setWorkspace,
+    pushToast,
+  } = useApp();
+  const {pick, formatDualPrice, formatDate} = useTranslation();
+
+  const [nameKm, setNameKm] = useState(shop.name.km);
+  const [nameEn, setNameEn] = useState(shop.name.en);
+  const [slugInput, setSlugInput] = useState(shop.slug);
+  const [bankName, setBankName] = useState(shop.paymentQrBankName);
+  const [accName, setAccName] = useState(shop.paymentQrAccountName);
+  const [qrImageUrl, setQrImageUrl] = useState(shop.paymentQrImageUrl || '');
+  const [adminOrderLink, setAdminOrderLink] = useState(
+    shop.adminOrderLink || (shop.telegramHandle ? `https://t.me/${shop.telegramHandle.replace(/^@/, '')}` : ''),
+  );
+  const [codEnabled, setCodEnabled] = useState(shop.codEnabled);
+  const [adminLinkEnabled, setAdminLinkEnabled] = useState(shop.adminLinkEnabled !== false);
+  const [qrEnabled, setQrEnabled] = useState(shop.qrEnabled);
+  const [autoSendTelegramOrderSummary, setAutoSendTelegramOrderSummary] = useState(
+    shop.autoSendTelegramOrderSummary !== false,
+  );
+  const [rate, setRate] = useState(shop.exchangeRate);
+  const [ticketSubj, setTicketSubj] = useState('');
+  const [ticketMsg, setTicketMsg] = useState('');
+
+  useEffect(() => {
+    setNameKm(shop.name.km);
+    setNameEn(shop.name.en);
+    setSlugInput(shop.slug);
+    setBankName(shop.paymentQrBankName);
+    setAccName(shop.paymentQrAccountName);
+    setQrImageUrl(shop.paymentQrImageUrl || '');
+    setAdminOrderLink(
+      shop.adminOrderLink || (shop.telegramHandle ? `https://t.me/${shop.telegramHandle.replace(/^@/, '')}` : ''),
+    );
+    setCodEnabled(shop.codEnabled);
+    setAdminLinkEnabled(shop.adminLinkEnabled !== false);
+    setQrEnabled(shop.qrEnabled);
+    setAutoSendTelegramOrderSummary(shop.autoSendTelegramOrderSummary !== false);
+    setRate(shop.exchangeRate);
+  }, [shop]);
+
+  const handleQrImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => setQrImageUrl(String(reader.result || ''));
+    reader.readAsDataURL(file);
+  };
+
+  const shopOrders = useMemo(() => orders.filter((o) => o.shopId === shop.id), [orders, shop.id]);
+  const shopProducts = useMemo(() => products.filter((p) => p.shopId === shop.id), [products, shop.id]);
+  const totalRevenue = shopOrders.filter((o) => o.status !== 'Cancelled').reduce((s, o) => s + o.total, 0);
+  const storefrontUrl = `${window.location.origin}/#/shop/${shop.slug}`;
+
+  if (section === 'reports') {
+    const byStatus = ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'].map((st) => ({
+      status: st,
+      count: shopOrders.filter((o) => o.status === st).length,
+    }));
+    const paidSum = shopOrders.filter((o) => o.paymentStatus === 'Paid').reduce((s, o) => s + o.total, 0);
+    return (
+      <div className="space-y-6">
+        <h2 className="text-xl font-bold text-[#1e2547]">Shop Reports & Analytics</h2>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="soft-card p-5">
+            <div className="text-xs font-semibold text-[#7880a0]">Gross Order Volume</div>
+            <div className="mt-1 text-2xl font-bold tabular-nums text-[#1e2547]">
+              {formatDualPrice(totalRevenue, shop.currency, shop.exchangeRate).primary}
+            </div>
+          </div>
+          <div className="soft-card p-5">
+            <div className="text-xs font-semibold text-[#7880a0]">Verified Paid Revenue</div>
+            <div className="mt-1 text-2xl font-bold tabular-nums text-[#544ee8]">
+              {formatDualPrice(paidSum, shop.currency, shop.exchangeRate).primary}
+            </div>
+          </div>
+          <div className="soft-card p-5">
+            <div className="text-xs font-semibold text-[#7880a0]">Low Stock Items</div>
+            <div className="mt-1 text-2xl font-bold tabular-nums text-amber-600">
+              {shopProducts.filter((p) => p.stock <= p.lowStockThreshold).length}
+            </div>
+          </div>
+        </div>
+
+        <div className="soft-card p-5">
+          <h3 className="text-sm font-bold text-[#1e2547] mb-3">Orders by Status</h3>
+          <div className="grid grid-cols-2 sm:grid-cols-6 gap-3">
+            {byStatus.map((row) => (
+              <div key={row.status} className="rounded-2xl bg-[#f4f6ff] p-3 text-center">
+                <div className="text-xs font-semibold text-[#7880a0]">{row.status}</div>
+                <div className="mt-1 text-lg font-bold tabular-nums text-[#1e2547]">{row.count}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (section === 'shopLink') {
+    return (
+      <div className="max-w-xl space-y-6">
+        <h2 className="text-xl font-bold text-[#1e2547]">Shop Link & Storefront QR</h2>
+        <div className="soft-card p-6 text-center space-y-4">
+          <div className="soft-card-sm inline-block bg-white p-4">
+            <QRCodeSVG id="owner-shop-qr" value={storefrontUrl} size={180} bgColor="#FFFFFF" fgColor="#1E2547" />
+          </div>
+          <div className="rounded-xl bg-[#f4f6ff] p-3 font-mono text-xs text-[#544ee8] break-all">{storefrontUrl}</div>
+          <div className="flex flex-wrap justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard?.writeText(storefrontUrl);
+                pushToast('success', 'Copied storefront URL.');
+              }}
+              className="soft-btn-secondary inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold"
+            >
+              <Copy className="h-3.5 w-3.5" /> Copy Link
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const svg = document.getElementById('owner-shop-qr');
+                if (!svg) return;
+                const blob = new Blob([svg.outerHTML], {type: 'image/svg+xml'});
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `${shop.slug}-qr.svg`;
+                a.click();
+                URL.revokeObjectURL(url);
+              }}
+              className="soft-btn-secondary inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold"
+            >
+              <QrCode className="h-3.5 w-3.5" /> Download QR
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveStoreSlug(shop.slug);
+                setWorkspace('storefront');
+              }}
+              className="soft-btn-primary inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold"
+            >
+              <ExternalLink className="h-3.5 w-3.5" /> Open Storefront
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (section === 'subscription') {
+    const sub = subscriptions.find((s) => s.shopId === shop.id);
+    const currentPlan = plans.find((p) => p.id === sub?.planId) || plans[0];
+    const history = platformPayments.filter((pp) => pp.shopId === shop.id);
+    return (
+      <div className="space-y-6">
+        <div>
+          <h2 className="text-xl font-bold text-[#1e2547]">Platform Subscription</h2>
+          <p className="text-xs text-[#7880a0]">
+            Current Plan: <strong className="text-[#1e2547]">{pick(currentPlan.name)}</strong> · Status: {sub?.status} · Ends {sub ? formatDate(sub.endsAt) : '—'}
+          </p>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          {plans.map((pl) => (
+            <div key={pl.id} className="soft-card flex flex-col justify-between p-5">
+              <div>
+                <div className="text-sm font-bold text-[#1e2547]">{pick(pl.name)}</div>
+                <div className="mt-1 text-2xl font-bold tabular-nums text-[#544ee8]">
+                  ${pl.priceMonthly}<span className="text-xs font-normal text-[#7880a0]">/mo</span>
+                </div>
+                <p className="mt-2 text-xs text-[#4b5378]">{pick(pl.description)}</p>
+                <p className="mt-2 text-xs text-[#7880a0] tabular-nums">Up to {pl.productLimit} products</p>
+              </div>
+              <button
+                type="button"
+                disabled={pl.id === currentPlan.id}
+                onClick={() => submitSubscriptionPayment(shop.id, pl.id, 'SUBSCRIPTION_RECEIPT_UPLOADED')}
+                className="soft-btn-primary mt-4 w-full rounded-full py-2.5 text-xs font-semibold disabled:opacity-40"
+              >
+                {pl.id === currentPlan.id ? 'Current Plan' : 'Submit Upgrade Receipt'}
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <div className="soft-card p-5">
+          <h3 className="text-sm font-bold text-[#1e2547] mb-3">Subscription Payment History</h3>
+          {history.length === 0 ? (
+            <p className="text-xs text-[#7880a0]">No subscription receipts submitted yet.</p>
+          ) : (
+            <div className="divide-y divide-[#eef0ff] text-xs">
+              {history.map((h) => (
+                <div key={h.id} className="flex items-center justify-between py-2.5">
+                  <div>
+                    <span className="font-bold text-[#1e2547]">{h.planName}</span> · <span className="text-[#7880a0]">{formatDate(h.submittedAt)}</span>
+                  </div>
+                  <StatusLabel tone={h.status === 'Paid' ? 'emerald' : h.status === 'Rejected' ? 'red' : 'amber'} label={h.status} />
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (section === 'support') {
+    const shopTickets = tickets.filter((t) => t.shopId === shop.id);
+    return (
+      <div className="space-y-6">
+        <h2 className="text-xl font-bold text-[#1e2547]">Help & Support Tickets</h2>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!ticketSubj.trim() || !ticketMsg.trim()) return;
+            addSupportTicket(shop.id, ticketSubj, ticketMsg);
+            setTicketSubj('');
+            setTicketMsg('');
+          }}
+          className="soft-card max-w-xl p-5 space-y-3"
+        >
+          <input value={ticketSubj} onChange={(e) => setTicketSubj(e.target.value)} placeholder="Subject" className="w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-sm text-[#1e2547] focus:outline-none" required />
+          <textarea rows={3} value={ticketMsg} onChange={(e) => setTicketMsg(e.target.value)} placeholder="Describe your issue..." className="w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-sm text-[#1e2547] focus:outline-none" required />
+          <button type="submit" className="soft-btn-primary rounded-full px-5 py-2.5 text-xs font-semibold">Submit Ticket</button>
+        </form>
+        <div className="space-y-3">
+          {shopTickets.map((t) => (
+            <div key={t.id} className="soft-card p-4 text-sm">
+              <div className="flex justify-between">
+                <span className="font-bold text-[#1e2547]">{t.subject}</span>
+                <span className="text-xs font-semibold text-[#544ee8] capitalize">{t.status}</span>
+              </div>
+              <p className="mt-1 text-xs text-[#7880a0]">{t.message}</p>
+              {t.reply && <p className="mt-2 rounded-xl bg-[#f4f6ff] p-2.5 text-xs text-[#4b5378]">Reply: {t.reply}</p>}
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  // myShop or settings
+  return (
+    <div className="max-w-2xl space-y-6">
+      <h2 className="text-xl font-bold text-[#1e2547]">
+        {section === 'myShop' ? 'My Shop Profile & Status' : 'Shop Currency, Admin Link & Payment QR Settings'}
+      </h2>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          const res = updateShop(shop.id, {
+            name: {km: nameKm, en: nameEn},
+            slug: slugInput,
+            paymentQrBankName: bankName,
+            paymentQrAccountName: accName,
+            paymentQrImageUrl: qrImageUrl || undefined,
+            adminOrderLink: adminOrderLink.trim() ? normalizeAdminLink(adminOrderLink) : undefined,
+            codEnabled,
+            adminLinkEnabled,
+            qrEnabled,
+            autoSendTelegramOrderSummary,
+            exchangeRate: rate,
+          });
+          if (!res.ok && res.error) pushToast('error', res.error);
+        }}
+        className="soft-card p-6 space-y-5 text-sm"
+      >
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs font-semibold text-[#4b5378]">Shop Name (Khmer)</label>
+            <input value={nameKm} onChange={(e) => setNameKm(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-[#4b5378]">Shop Name (English)</label>
+            <input value={nameEn} onChange={(e) => setNameEn(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
+          </div>
+        </div>
+        <div>
+          <label className="block text-xs font-semibold text-[#4b5378]">Unique Public Slug</label>
+          <input value={slugInput} onChange={(e) => setSlugInput(e.target.value)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 font-mono text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs font-semibold text-[#4b5378]">Primary Currency</label>
+            <select
+              value={shop.currency}
+              onChange={(e) => updateShop(shop.id, {currency: e.target.value as Shop['currency']})}
+              className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
+            >
+              <option value="USD">USD (Dual with KHR)</option>
+              <option value="KHR">KHR (Dual with USD)</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-[#4b5378]">KHR per 1 USD</label>
+            <input type="number" value={rate} onChange={(e) => setRate(Number(e.target.value) || 4100)} className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2.5 tabular-nums text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
+          </div>
+        </div>
+
+        {/* Payment Methods & Admin Order Link */}
+        <div className="rounded-2xl bg-[#f7f8ff] p-4 space-y-3">
+          <div className="text-xs font-bold text-[#1e2547]">Checkout Payment Methods</div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+            <label className="flex items-center gap-2 rounded-xl bg-white px-3 py-2.5 cursor-pointer">
+              <input type="checkbox" checked={codEnabled} onChange={(e) => setCodEnabled(e.target.checked)} className="accent-[#5b5fef]" />
+              <span className="font-semibold text-[#1e2547]">ទិញផ្ទាល់ (Direct / COD)</span>
+            </label>
+            <label className="flex items-center gap-2 rounded-xl bg-white px-3 py-2.5 cursor-pointer">
+              <input type="checkbox" checked={adminLinkEnabled} onChange={(e) => setAdminLinkEnabled(e.target.checked)} className="accent-[#5b5fef]" />
+              <span className="font-semibold text-[#1e2547]">ផ្ញើ Link ទៅ Admin</span>
+            </label>
+            <label className="flex items-center gap-2 rounded-xl bg-white px-3 py-2.5 cursor-pointer">
+              <input type="checkbox" checked={qrEnabled} onChange={(e) => setQrEnabled(e.target.checked)} className="accent-[#5b5fef]" />
+              <span className="font-semibold text-[#1e2547]">QR Payment</span>
+            </label>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-[#4b5378]">
+              Admin Link for Orders (Telegram / Messenger / WhatsApp URL)
+            </label>
+            <input
+              value={adminOrderLink}
+              onChange={(e) => setAdminOrderLink(e.target.value)}
+              placeholder="https://t.me/your_admin_username"
+              className="mt-1 w-full rounded-xl bg-white px-3 py-2.5 text-xs font-mono text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
+            />
+            <p className="mt-1 text-[11px] text-[#7880a0]">
+              Customers choosing "ផ្ញើ Link ទៅ Admin" get a live Order Items link to send directly to this URL.
+            </p>
+          </div>
+
+          <label className="flex items-start gap-2.5 rounded-xl bg-white px-3.5 py-3 cursor-pointer text-xs">
+            <input
+              type="checkbox"
+              checked={autoSendTelegramOrderSummary}
+              onChange={(e) => setAutoSendTelegramOrderSummary(e.target.checked)}
+              className="mt-0.5 accent-[#5b5fef]"
+            />
+            <div>
+              <div className="font-semibold text-[#1e2547]">
+                Prepare instant Telegram direct payment link & item summary on new orders
+              </div>
+              <div className="text-[11px] text-[#7880a0]">
+                Automatically generates a ready-to-send customer Telegram message with item breakdown and direct QR payment link whenever an order is created.
+              </div>
+            </div>
+          </label>
+        </div>
+
+        {/* QR Payment Info & Admin QR Image Upload */}
+        <div className="rounded-2xl bg-[#f7f8ff] p-4 space-y-3">
+          <div className="text-xs font-bold text-[#1e2547]">QR Payment Image & Bank Details</div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-[#4b5378]">QR Bank / Wallet</label>
+              <input value={bankName} onChange={(e) => setBankName(e.target.value)} className="mt-1 w-full rounded-xl bg-white px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#4b5378]">QR Account Holder</label>
+              <input value={accName} onChange={(e) => setAccName(e.target.value)} className="mt-1 w-full rounded-xl bg-white px-3 py-2.5 text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30" />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-[#4b5378] mb-1.5">
+              Upload Admin QR Image (KHQR / Bank QR Photo)
+            </label>
+            <div className="flex flex-col sm:flex-row items-center gap-4 rounded-xl bg-white p-3.5">
+              <div className="h-28 w-24 shrink-0 overflow-hidden rounded-xl bg-[#f4f6ff] flex items-center justify-center">
+                {qrImageUrl ? (
+                  <img src={qrImageUrl} alt="Shop QR" className="h-full w-full object-contain" />
+                ) : (
+                  <QrCode className="h-8 w-8 text-[#8d95b5]" />
+                )}
+              </div>
+              <div className="flex-1 space-y-2 text-xs text-center sm:text-left">
+                <p className="text-[#7880a0]">
+                  Upload your ABA, Wing, ACLEDA, or Bakong KHQR image. Customers will scan this image during QR checkout and upload their receipt image.
+                </p>
+                <div className="flex flex-wrap justify-center sm:justify-start gap-2">
+                  <label className="soft-btn-primary inline-flex cursor-pointer items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold">
+                    <Upload className="h-3.5 w-3.5" />
+                    {qrImageUrl ? 'Replace QR Image' : 'Upload QR Image'}
+                    <input type="file" accept="image/*" onChange={handleQrImageUpload} className="hidden" />
+                  </label>
+                  {qrImageUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setQrImageUrl('')}
+                      className="soft-btn-secondary rounded-full px-3.5 py-1.5 text-xs font-semibold text-rose-600"
+                    >
+                      Remove Image
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between pt-2">
+          <button
+            type="button"
+            onClick={() => updateShop(shop.id, {status: shop.status === 'active' ? 'disabled' : 'active'})}
+            className="soft-btn-secondary rounded-full px-4 py-2 text-xs font-semibold"
+          >
+            {shop.status === 'active' ? 'Disable Storefront' : 'Enable Storefront'}
+          </button>
+          <button type="submit" className="soft-btn-primary rounded-full px-5 py-2.5 text-xs font-semibold">
+            Save Changes
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+};

@@ -1,0 +1,6 @@
+{
+  "name": "SUPER MINI SHOP",
+  "description": "One Account. One Shop. One Powerful Platform. Multi-tenant Khmer & English online shop SaaS with Telegram onboarding, offline IndexedDB sync, and guest checkout.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
