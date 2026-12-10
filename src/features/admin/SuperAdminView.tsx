@@ -1,16 +1,24 @@
-import React, {useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   Bot,
   CheckCircle2,
   CreditCard,
+  Download,
+  Eye,
+  EyeOff,
   FileText,
+  KeyRound,
   Layers,
   LayoutDashboard,
   LifeBuoy,
+  Lock,
   Pencil,
+  Search,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   Store,
   Users,
@@ -22,10 +30,10 @@ import {
   RadialRingGauge,
   SparklineCard,
 } from '../../components/common/SoftUIWidgets';
-import {EmptyState, LanguageToggle, StatusLabel} from '../../components/common/UIPrimitives';
+import {LanguageToggle, StatusLabel} from '../../components/common/UIPrimitives';
 import {useTranslation} from '../../i18n';
 import {useApp} from '../../stores/AppContext';
-import type {Currency, Shop, ShopTypeSlug} from '../../types';
+import type {AdminLog, Currency, Shop, ShopTypeSlug} from '../../types';
 
 type AdminTab =
   | 'overview'
@@ -59,6 +67,14 @@ export const SuperAdminView: React.FC = () => {
     updateShopAdmin,
     reviewPlatformPayment,
     resolveTicketAdmin,
+    adminVerified,
+    adminSessionExpiresAt,
+    adminBootstrapStatus,
+    refreshAdminBootstrapStatus,
+    claimAdminBootstrap,
+    verifyAdminBootstrap,
+    lockAdminConsole,
+    recordAdminAudit,
     pushToast,
   } = useApp();
 
@@ -83,6 +99,46 @@ export const SuperAdminView: React.FC = () => {
     address: '',
   });
 
+  // Bootstrap verification modal state
+  const [statusLoading, setStatusLoading] = useState(true);
+  const [passcode, setPasscode] = useState('');
+  const [confirmPasscode, setConfirmPasscode] = useState('');
+  const [actorNameInput, setActorNameInput] = useState('Vannak Admin');
+  const [showPasscode, setShowPasscode] = useState(false);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // Audit log filter state
+  const [auditSeverityFilter, setAuditSeverityFilter] = useState<'all' | 'info' | 'warning' | 'critical'>('all');
+  const [auditSearch, setAuditSearch] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    setStatusLoading(true);
+    void refreshAdminBootstrapStatus().finally(() => {
+      if (active) setStatusLoading(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [refreshAdminBootstrapStatus]);
+
+  const filteredAuditLogs = useMemo(() => {
+    const q = auditSearch.trim().toLowerCase();
+    return adminLogs.filter((log) => {
+      const sev = log.severity || 'info';
+      if (auditSeverityFilter !== 'all' && sev !== auditSeverityFilter) return false;
+      if (!q) return true;
+      return (
+        log.action.toLowerCase().includes(q) ||
+        log.details.toLowerCase().includes(q) ||
+        log.actorName.toLowerCase().includes(q) ||
+        log.targetType.toLowerCase().includes(q) ||
+        log.targetId.toLowerCase().includes(q)
+      );
+    });
+  }, [adminLogs, auditSeverityFilter, auditSearch]);
+
   const openEditShop = (s: Shop) => {
     setEditingShop(s);
     setEditForm({
@@ -101,17 +157,243 @@ export const SuperAdminView: React.FC = () => {
     });
   };
 
-  if (currentProfile.role !== 'super_admin') {
+  const handleBootstrapSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    const trimmed = passcode.trim();
+    if (!trimmed) {
+      setAuthError('Please enter your Super Admin bootstrap passcode.');
+      return;
+    }
+
+    if (adminBootstrapStatus?.requiresInitialClaim) {
+      if (trimmed.length < 8) {
+        setAuthError('Bootstrap passcode must be at least 8 characters.');
+        return;
+      }
+      if (trimmed !== confirmPasscode.trim()) {
+        setAuthError('Passcode confirmation does not match.');
+        return;
+      }
+      setAuthSubmitting(true);
+      const res = await claimAdminBootstrap(trimmed, actorNameInput);
+      setAuthSubmitting(false);
+      if (!res.ok) {
+        setAuthError(res.error || 'Could not claim bootstrap credentials.');
+        return;
+      }
+      setPasscode('');
+      setConfirmPasscode('');
+      return;
+    }
+
+    setAuthSubmitting(true);
+    const res = await verifyAdminBootstrap(trimmed);
+    setAuthSubmitting(false);
+    if (!res.ok) {
+      setAuthError(res.error || 'Invalid Super Admin bootstrap credentials.');
+      return;
+    }
+    setPasscode('');
+  };
+
+  const handleExportAuditLogs = () => {
+    const payload = JSON.stringify(
+      {
+        exportedAt: new Date().toISOString(),
+        exportedBy: `${currentProfile.firstName} ${currentProfile.lastName || ''}`.trim(),
+        totalEntries: filteredAuditLogs.length,
+        logs: filteredAuditLogs,
+      },
+      null,
+      2,
+    );
+    const blob = new Blob([payload], {type: 'application/json'});
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `super-admin-audit-logs-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+
+    void recordAdminAudit({
+      action: 'EXPORT_ADMIN_AUDIT_LOGS',
+      targetType: 'audit_log',
+      targetId: `count:${filteredAuditLogs.length}`,
+      details: `Exported ${filteredAuditLogs.length} immutable audit log entries as JSON`,
+      severity: 'info',
+    });
+    pushToast('success', 'Audit logs exported as JSON.');
+  };
+
+  if (!adminVerified) {
+    const isInitialClaim = Boolean(adminBootstrapStatus?.requiresInitialClaim);
+    const modeLabel =
+      adminBootstrapStatus?.mode === 'env_key'
+        ? 'Environment Secret Key Required'
+        : adminBootstrapStatus?.mode === 'claimed'
+          ? `Claimed Passcode (${adminBootstrapStatus.claimedBy || 'Admin'})`
+          : 'First-Run Bootstrap Setup';
+
     return (
-      <div className="min-h-screen bg-[#eceffd] p-8">
-        <div className="mx-auto max-w-md">
-          <EmptyState
-            title="403 — Super Admin Authorization Required"
-            description="Super Admin privileges can only be granted by a trusted server-side process."
-            actionLabel="Return to Workspace Hub"
-            onAction={() => setWorkspace('hub')}
-          />
-        </div>
+      <div className="min-h-screen bg-[#eceffd] text-[#1e2547] flex flex-col">
+        <header className="px-4 lg:px-6 pt-3 pb-2">
+          <div className="soft-card-sm mx-auto max-w-4xl flex items-center justify-between px-4 py-2.5">
+            <button
+              type="button"
+              onClick={() => setWorkspace('hub')}
+              className="text-xs font-semibold text-[#7880a0] hover:text-[#544ee8]"
+            >
+              ← {t('nav.hub')}
+            </button>
+            <LanguageToggle />
+          </div>
+        </header>
+
+        <main className="flex-1 flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="bootstrap-modal-title"
+            className="soft-card w-full max-w-md p-6 sm:p-7 space-y-5"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="soft-icon-tile-solid flex h-11 w-11 shrink-0 items-center justify-center">
+                  <KeyRound className="h-5 w-5" />
+                </div>
+                <div>
+                  <h1 id="bootstrap-modal-title" className="text-lg font-bold text-[#1e2547]">
+                    {isInitialClaim
+                      ? 'First-Run Super Admin Setup'
+                      : 'Super Admin Verification'}
+                  </h1>
+                  <p className="text-xs text-[#6c7496]">
+                    {isInitialClaim
+                      ? 'Claim one-time server bootstrap credentials to unlock platform governance.'
+                      : 'Verify server bootstrap credentials to open the Super Admin Console.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWorkspace('hub')}
+                aria-label="Return to Hub"
+                className="soft-icon-tile p-1.5"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {statusLoading ? (
+              <div className="rounded-2xl bg-[#f4f6ff] p-4 text-xs font-medium text-[#6c7496]">
+                Checking server bootstrap credential state...
+              </div>
+            ) : (
+              <form onSubmit={handleBootstrapSubmit} className="space-y-4 text-xs">
+                <div className="flex items-center justify-between rounded-2xl bg-[#f4f6ff] px-3.5 py-2.5">
+                  <span className="font-semibold text-[#4b5378]">Verification Mode</span>
+                  <span className="font-mono font-bold text-[#544ee8]">{modeLabel}</span>
+                </div>
+
+                {isInitialClaim && (
+                  <div className="rounded-2xl bg-amber-50 border border-amber-200 p-3 text-amber-900 leading-relaxed">
+                    No <code className="font-mono font-bold">ADMIN_BOOTSTRAP_KEY</code> secret is set on this server. Create a strong passcode (8+ chars) to claim Super Admin access once. Setting <code className="font-mono font-bold">ADMIN_BOOTSTRAP_KEY</code> in server secrets overrides this automatically.
+                  </div>
+                )}
+
+                {isInitialClaim && (
+                  <div>
+                    <label className="block font-semibold text-[#4b5378]">Admin Display Name</label>
+                    <input
+                      type="text"
+                      value={actorNameInput}
+                      onChange={(e) => setActorNameInput(e.target.value)}
+                      required
+                      maxLength={80}
+                      className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label className="block font-semibold text-[#4b5378]">
+                    {isInitialClaim ? 'Create Bootstrap Passcode' : 'Bootstrap Passcode'}
+                  </label>
+                  <div className="relative mt-1">
+                    <input
+                      type={showPasscode ? 'text' : 'password'}
+                      value={passcode}
+                      onChange={(e) => {
+                        setPasscode(e.target.value);
+                        if (authError) setAuthError(null);
+                      }}
+                      autoFocus
+                      required
+                      placeholder={isInitialClaim ? 'Minimum 8 characters' : 'Enter Super Admin bootstrap key'}
+                      className="w-full rounded-xl bg-[#f4f6ff] pl-3.5 pr-10 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPasscode((v) => !v)}
+                      aria-label={showPasscode ? 'Hide passcode' : 'Show passcode'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#7880a0] hover:text-[#544ee8]"
+                    >
+                      {showPasscode ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                {isInitialClaim && (
+                  <div>
+                    <label className="block font-semibold text-[#4b5378]">Confirm Passcode</label>
+                    <input
+                      type={showPasscode ? 'text' : 'password'}
+                      value={confirmPasscode}
+                      onChange={(e) => {
+                        setConfirmPasscode(e.target.value);
+                        if (authError) setAuthError(null);
+                      }}
+                      required
+                      placeholder="Re-enter bootstrap passcode"
+                      className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3.5 py-2.5 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#544ee8]/30"
+                    />
+                  </div>
+                )}
+
+                {authError && (
+                  <div className="flex items-start gap-2 rounded-2xl bg-rose-50 border border-rose-200 p-3 text-rose-800">
+                    <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>{authError}</span>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setWorkspace('hub')}
+                    className="soft-btn-secondary rounded-full px-4 py-2.5 text-xs font-semibold"
+                  >
+                    Return to Hub
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={authSubmitting}
+                    className="soft-btn-primary flex-1 rounded-full px-5 py-2.5 text-xs font-bold disabled:opacity-50"
+                  >
+                    {authSubmitting
+                      ? 'Verifying...'
+                      : isInitialClaim
+                        ? 'Claim & Unlock Console'
+                        : 'Verify & Unlock Console'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </main>
       </div>
     );
   }
@@ -138,23 +420,58 @@ export const SuperAdminView: React.FC = () => {
   const activeShopsCount = shops.filter((s) => s.status === 'active').length;
   const activeRatio = shops.length ? Math.round((activeShopsCount / shops.length) * 100) : 100;
 
+  const renderSeverityBadge = (severity: AdminLog['severity'] = 'info') => {
+    if (severity === 'critical') {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-bold uppercase text-rose-700">
+          <ShieldAlert className="h-3 w-3" /> Critical
+        </span>
+      );
+    }
+    if (severity === 'warning') {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-800">
+          <AlertTriangle className="h-3 w-3" /> Warning
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-[#eef0ff] px-2 py-0.5 text-[10px] font-bold uppercase text-[#544ee8]">
+        Info
+      </span>
+    );
+  };
+
   return (
     <div className="min-h-screen bg-[#eceffd] text-[#1e2547] flex flex-col">
       <header className="sticky top-0 z-30 bg-[#eceffd]/90 backdrop-blur-md px-4 lg:px-6 pt-3 pb-2">
-        <div className="soft-card-sm flex items-center justify-between px-4 py-2.5">
-          <div className="flex items-center gap-3">
+        <div className="soft-card-sm flex items-center justify-between gap-3 px-4 py-2.5">
+          <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setWorkspace('hub')}
-              className="text-xs font-semibold text-[#7880a0] hover:text-[#544ee8]"
+              className="text-xs font-semibold text-[#7880a0] hover:text-[#544ee8] whitespace-nowrap shrink-0"
             >
               ← {t('nav.hub')}
             </button>
             <span className="text-[#c7cdf0]">/</span>
-            <span className="text-sm font-bold text-[#1e2547]">SUPER MINI SHOP · Super Admin Console</span>
+            <span className="text-sm font-bold text-[#1e2547] truncate">
+              SUPER MINI SHOP · Super Admin Console
+            </span>
           </div>
-          <div className="flex items-center gap-3">
-            <span className="hidden sm:inline text-xs font-medium text-[#7880a0]">Signed in as {currentProfile.firstName}</span>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <span className="hidden lg:inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-[11px] font-semibold text-emerald-700">
+              <ShieldCheck className="h-3.5 w-3.5" />
+              Verified · {currentProfile.firstName}
+              {adminSessionExpiresAt ? ` (until ${new Date(adminSessionExpiresAt).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})})` : ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => void lockAdminConsole(true)}
+              className="soft-btn-secondary inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+            >
+              <Lock className="h-3.5 w-3.5" /> Lock Session
+            </button>
             <LanguageToggle />
           </div>
         </div>
@@ -258,13 +575,23 @@ export const SuperAdminView: React.FC = () => {
               </div>
 
               <div className="soft-card p-5">
-                <h2 className="text-sm font-bold text-[#1e2547] mb-3">Recent Audited Activities</h2>
+                <div className="flex items-center justify-between mb-3">
+                  <h2 className="text-sm font-bold text-[#1e2547]">Recent Audited Activities</h2>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('adminLogs')}
+                    className="text-xs font-semibold text-[#544ee8] hover:underline"
+                  >
+                    View all ({adminLogs.length})
+                  </button>
+                </div>
                 <div className="divide-y divide-[#eef0ff] text-xs">
                   {adminLogs.slice(0, 6).map((log) => (
-                    <div key={log.id} className="flex items-center justify-between py-2.5">
-                      <div>
+                    <div key={log.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {renderSeverityBadge(log.severity)}
                         <span className="font-mono font-bold text-[#1e2547]">{log.action}</span>
-                        <span className="ml-2 text-[#4b5378]">{log.details}</span>
+                        <span className="text-[#4b5378]">{log.details}</span>
                       </div>
                       <span className="text-[#8d95b5]">{formatDate(log.createdAt)}</span>
                     </div>
@@ -399,7 +726,16 @@ export const SuperAdminView: React.FC = () => {
                   </div>
                   <button
                     type="button"
-                    onClick={() => pushToast('success', `Saved configurable plan "${pl.name.en}".`)}
+                    onClick={() => {
+                      void recordAdminAudit({
+                        action: 'UPDATE_SUBSCRIPTION_PLAN',
+                        targetType: 'subscription_plan',
+                        targetId: pl.id,
+                        details: `Updated plan "${pl.name.en}" ($${pl.priceMonthly}/mo, ${pl.productLimit} products)`,
+                        severity: 'critical',
+                      });
+                      pushToast('success', `Saved configurable plan "${pl.name.en}".`);
+                    }}
                     className="soft-btn-primary w-full rounded-full py-2.5 text-xs font-semibold"
                   >
                     Save Plan Config
@@ -492,7 +828,16 @@ export const SuperAdminView: React.FC = () => {
               </p>
               <button
                 type="button"
-                onClick={() => pushToast('success', 'Telegram public bot handle updated.')}
+                onClick={() => {
+                  void recordAdminAudit({
+                    action: 'UPDATE_TELEGRAM_BOT_CONFIG',
+                    targetType: 'telegram_bot',
+                    targetId: 'global',
+                    details: `Updated public Telegram bot handle to ${botUsername.trim() || '@SuperMiniShopBot'}`,
+                    severity: 'warning',
+                  });
+                  pushToast('success', 'Telegram public bot handle updated.');
+                }}
                 className="soft-btn-primary rounded-full px-5 py-2.5 text-xs font-semibold"
               >
                 Save Telegram Config
@@ -572,7 +917,16 @@ export const SuperAdminView: React.FC = () => {
               </div>
               <button
                 type="button"
-                onClick={() => pushToast('success', 'Global system settings updated.')}
+                onClick={() => {
+                  void recordAdminAudit({
+                    action: 'UPDATE_SYSTEM_SETTINGS',
+                    targetType: 'system_settings',
+                    targetId: 'global',
+                    details: `Updated default exchange rate (${defaultRate} KHR/USD) and order tracking limit (${rateLimitPerMin} req/min)`,
+                    severity: 'critical',
+                  });
+                  pushToast('success', 'Global system settings updated.');
+                }}
                 className="soft-btn-primary rounded-full px-5 py-2.5 text-xs font-semibold"
               >
                 Save System Settings
@@ -582,18 +936,75 @@ export const SuperAdminView: React.FC = () => {
 
           {activeTab === 'adminLogs' && (
             <div className="soft-card overflow-hidden">
-              <div className="border-b border-[#eef0ff] px-5 py-3.5 text-sm font-bold text-[#1e2547]">Immutable Admin Audit Logs</div>
-              <div className="divide-y divide-[#eef0ff] text-xs">
-                {adminLogs.map((log) => (
-                  <div key={log.id} className="flex items-center justify-between p-4">
-                    <div>
-                      <span className="font-mono font-bold text-[#1e2547]">{log.action}</span>
-                      <span className="ml-2 text-[#4b5378]">{log.details}</span>
-                      <div className="text-[#8d95b5]">Actor: {log.actorName} · Target: {log.targetType}/{log.targetId}</div>
-                    </div>
-                    <span className="text-[#8d95b5]">{formatDate(log.createdAt)}</span>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#eef0ff] px-5 py-3.5">
+                <div>
+                  <div className="text-sm font-bold text-[#1e2547]">Immutable Admin Audit Logs</div>
+                  <div className="text-[11px] text-[#7880a0]">
+                    Server-verified append-only log of Super Admin authentication and platform changes
                   </div>
-                ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleExportAuditLogs}
+                  className="soft-btn-secondary inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                >
+                  <Download className="h-3.5 w-3.5" /> Export Audit JSON
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#eef0ff] bg-[#f7f8ff] px-5 py-3 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(['all', 'info', 'warning', 'critical'] as const).map((sev) => (
+                    <button
+                      key={sev}
+                      type="button"
+                      onClick={() => setAuditSeverityFilter(sev)}
+                      className={`rounded-full px-3 py-1 font-semibold capitalize transition-all ${
+                        auditSeverityFilter === sev
+                          ? 'soft-btn-primary'
+                          : 'bg-white text-[#6c7496] hover:text-[#544ee8]'
+                      }`}
+                    >
+                      {sev}
+                    </button>
+                  ))}
+                </div>
+                <div className="relative min-w-[220px] flex-1 max-w-xs">
+                  <Search className="h-3.5 w-3.5 text-[#7880a0] absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={auditSearch}
+                    onChange={(e) => setAuditSearch(e.target.value)}
+                    placeholder="Filter action, actor, or target..."
+                    className="w-full rounded-full bg-white pl-8 pr-3 py-1.5 text-xs text-[#1e2547] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="divide-y divide-[#eef0ff] text-xs">
+                {filteredAuditLogs.length === 0 ? (
+                  <div className="p-6 text-center text-[#7880a0]">
+                    No audit log entries match the selected severity or search query.
+                  </div>
+                ) : (
+                  filteredAuditLogs.map((log) => (
+                    <div key={log.id} className="flex flex-wrap items-start justify-between gap-3 p-4">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {renderSeverityBadge(log.severity)}
+                          <span className="rounded-full bg-[#f4f6ff] px-2 py-0.5 text-[10px] font-semibold uppercase text-[#6c7496]">
+                            {log.source || 'client'}
+                          </span>
+                          <span className="font-mono font-bold text-[#1e2547]">{log.action}</span>
+                        </div>
+                        <div className="text-[#4b5378]">{log.details}</div>
+                        <div className="text-[#8d95b5]">
+                          Actor: {log.actorName} · Target: {log.targetType}/{log.targetId}
+                        </div>
+                      </div>
+                      <span className="text-[#8d95b5] whitespace-nowrap">{formatDate(log.createdAt)}</span>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           )}

@@ -343,7 +343,18 @@ export interface AdminLog {
   targetType: string;
   targetId: string;
   details: string;
+  severity?: 'info' | 'warning' | 'critical';
+  source?: 'server' | 'client';
   createdAt: string;
+}
+
+export interface AdminBootstrapStatus {
+  mode: 'env_key' | 'claimed' | 'unclaimed';
+  requiresInitialClaim: boolean;
+  verified: boolean;
+  expiresAt: string | null;
+  claimedBy: string | null;
+  claimedAt: string | null;
 }
 
 export interface CartItem {

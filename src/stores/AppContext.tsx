@@ -42,6 +42,7 @@ import {
 } from '../lib/orderLink';
 import {runSyncQueue} from '../lib/syncEngine';
 import type {
+  AdminBootstrapStatus,
   AdminLog,
   Banner,
   CartItem,
@@ -222,6 +223,22 @@ interface AppContextValue {
   markNotificationRead: (id: string) => void;
   simulateServerVersionBump: (productId: string) => void;
 
+  // Super Admin Bootstrap Auth & Audit Logging
+  adminVerified: boolean;
+  adminSessionExpiresAt: string | null;
+  adminBootstrapStatus: AdminBootstrapStatus | null;
+  refreshAdminBootstrapStatus: () => Promise<AdminBootstrapStatus | null>;
+  claimAdminBootstrap: (passcode: string, actorName?: string) => Promise<{ok: boolean; error?: string}>;
+  verifyAdminBootstrap: (passcode: string) => Promise<{ok: boolean; error?: string}>;
+  lockAdminConsole: (returnToHub?: boolean) => Promise<void>;
+  recordAdminAudit: (entry: {
+    action: string;
+    targetType: string;
+    targetId: string;
+    details: string;
+    severity?: AdminLog['severity'];
+  }) => Promise<void>;
+
   // Toasts
   toasts: ToastMessage[];
   pushToast: (type: ToastMessage['type'], message: string) => void;
@@ -271,6 +288,12 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  // In-memory only Super Admin Bearer token (never persisted to localStorage/sessionStorage)
+  const [adminBearerToken, setAdminBearerToken] = useState<string | null>(null);
+  const [adminSessionExpiresAt, setAdminSessionExpiresAt] = useState<string | null>(null);
+  const [adminBootstrapStatus, setAdminBootstrapStatus] = useState<AdminBootstrapStatus | null>(null);
+  const adminBearerTokenRef = useRef<string | null>(null);
 
   const processedIdempotencyKeysRef = useRef<Set<string>>(new Set());
   const orderIdempotencyRef = useRef<Map<string, Order>>(new Map());
@@ -455,6 +478,11 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   };
 
   const switchProfile = async (profileId: string) => {
+    const target = profiles.find((p) => p.id === profileId);
+    if (target?.role === 'super_admin' && !adminBearerTokenRef.current) {
+      pushToast('error', 'Super Admin credentials verification required.');
+      return;
+    }
     await clearPrivateScopedData(scopeKey).catch(() => {});
     setCurrentProfileId(profileId);
     pushToast('info', 'Switched account and isolated cached owner workspace.');
@@ -1437,7 +1465,222 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     pushToast('info', 'Subscription receipt submitted for Super Admin review.');
   };
 
-  const reviewPlatformPayment = (paymentId: string, decision: 'Paid' | 'Rejected', note = '') => {
+    const mergeAdminAuditLogs = useCallback((incoming: AdminLog[]) => {
+      if (!incoming.length) return;
+      setAdminLogs((prev) => {
+        const seen = new Set<string>();
+        const merged: AdminLog[] = [];
+        for (const item of [...incoming, ...prev]) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            merged.push(item);
+          }
+        }
+        return merged.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      });
+    }, []);
+
+    const syncServerAuditLogs = useCallback(
+      async (token: string) => {
+        try {
+          const res = await fetch('/api/admin/audit-logs', {
+            headers: {Authorization: `Bearer ${token}`},
+          });
+          if (!res.ok) return;
+          const data = (await res.json()) as {logs?: AdminLog[]};
+          if (Array.isArray(data.logs)) {
+            mergeAdminAuditLogs(data.logs);
+          }
+        } catch {
+          // Offline or server unavailable; local log cache remains intact
+        }
+      },
+      [mergeAdminAuditLogs],
+    );
+
+    const refreshAdminBootstrapStatus = useCallback(async () => {
+      try {
+        const token = adminBearerTokenRef.current;
+        const res = await fetch('/api/admin/bootstrap/status', {
+          headers: token ? {Authorization: `Bearer ${token}`} : undefined,
+        });
+        if (!res.ok) return null;
+        const status = (await res.json()) as AdminBootstrapStatus;
+        setAdminBootstrapStatus(status);
+        if (!status.verified && token) {
+          adminBearerTokenRef.current = null;
+          setAdminBearerToken(null);
+          setAdminSessionExpiresAt(null);
+        }
+        return status;
+      } catch {
+        return null;
+      }
+    }, []);
+
+    const recordAdminAudit: AppContextValue['recordAdminAudit'] = useCallback(
+      async (entry) => {
+        const tempId = `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const actorName =
+          `${currentProfile.firstName} ${currentProfile.lastName || ''}`.trim() || 'Super Admin';
+        const clientLog: AdminLog = {
+          id: tempId,
+          actorName,
+          action: entry.action,
+          targetType: entry.targetType,
+          targetId: entry.targetId,
+          details: entry.details,
+          severity: entry.severity || 'info',
+          source: 'client',
+          createdAt: new Date().toISOString(),
+        };
+        setAdminLogs((prev) => [clientLog, ...prev]);
+
+        const token = adminBearerTokenRef.current;
+        if (!token) return;
+
+        try {
+          const res = await fetch('/api/admin/audit-logs', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              action: entry.action,
+              targetType: entry.targetType,
+              targetId: entry.targetId,
+              details: entry.details,
+              severity: entry.severity || 'info',
+            }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as {entry?: AdminLog};
+            if (data.entry) {
+              setAdminLogs((prev) => prev.map((l) => (l.id === tempId ? data.entry! : l)));
+            }
+          }
+        } catch {
+          // Keep client audit log entry if request fails transiently
+        }
+      },
+      [currentProfile.firstName, currentProfile.lastName],
+    );
+
+    const claimAdminBootstrap: AppContextValue['claimAdminBootstrap'] = async (passcode, actorName) => {
+      const adminProf = profiles.find((p) => p.role === 'super_admin');
+      const resolvedActor = actorName?.trim() || adminProf?.firstName || 'Vannak Admin';
+      try {
+        const res = await fetch('/api/admin/bootstrap/claim', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({passcode, actorName: resolvedActor}),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          token?: string;
+          expiresAt?: string;
+          error?: string;
+          auditEntry?: AdminLog;
+        };
+        if (!res.ok || !data.token) {
+          return {ok: false, error: data.error || 'Failed to claim Super Admin credentials.'};
+        }
+        adminBearerTokenRef.current = data.token;
+        setAdminBearerToken(data.token);
+        setAdminSessionExpiresAt(data.expiresAt || null);
+        if (adminProf) {
+          setCurrentProfileId(adminProf.id);
+        }
+        if (data.auditEntry) {
+          mergeAdminAuditLogs([data.auditEntry]);
+        }
+        await refreshAdminBootstrapStatus();
+        await syncServerAuditLogs(data.token);
+        pushToast('success', 'Super Admin bootstrap passcode claimed and verified.');
+        return {ok: true};
+      } catch {
+        return {ok: false, error: 'Unable to reach verification server.'};
+      }
+    };
+
+    const verifyAdminBootstrap: AppContextValue['verifyAdminBootstrap'] = async (passcode) => {
+      const adminProf = profiles.find((p) => p.role === 'super_admin');
+      const resolvedActor = adminProf?.firstName || 'Vannak Admin';
+      try {
+        const res = await fetch('/api/admin/auth/verify', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({passcode, actorName: resolvedActor}),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          token?: string;
+          expiresAt?: string;
+          error?: string;
+          auditEntry?: AdminLog;
+        };
+        if (!res.ok || !data.token) {
+          if (data.auditEntry) {
+            mergeAdminAuditLogs([data.auditEntry]);
+          }
+          return {ok: false, error: data.error || 'Invalid Super Admin bootstrap credentials.'};
+        }
+        adminBearerTokenRef.current = data.token;
+        setAdminBearerToken(data.token);
+        setAdminSessionExpiresAt(data.expiresAt || null);
+        if (adminProf) {
+          setCurrentProfileId(adminProf.id);
+        }
+        if (data.auditEntry) {
+          mergeAdminAuditLogs([data.auditEntry]);
+        }
+        await refreshAdminBootstrapStatus();
+        await syncServerAuditLogs(data.token);
+        pushToast('success', 'Super Admin session verified.');
+        return {ok: true};
+      } catch {
+        return {ok: false, error: 'Unable to reach verification server.'};
+      }
+    };
+
+    const lockAdminConsole = async (returnToHub = true) => {
+      const token = adminBearerTokenRef.current;
+      if (token) {
+        try {
+          const res = await fetch('/api/admin/auth/logout', {
+            method: 'POST',
+            headers: {Authorization: `Bearer ${token}`},
+          });
+          if (res.ok) {
+            const data = (await res.json()) as {auditEntry?: AdminLog};
+            if (data.auditEntry) {
+              mergeAdminAuditLogs([data.auditEntry]);
+            }
+          }
+        } catch {
+          // Proceed with local lock even if network request fails
+        }
+      }
+      adminBearerTokenRef.current = null;
+      setAdminBearerToken(null);
+      setAdminSessionExpiresAt(null);
+      const firstOwner = profiles.find((p) => p.role === 'shop_owner');
+      if (firstOwner) {
+        setCurrentProfileId(firstOwner.id);
+      }
+      await refreshAdminBootstrapStatus();
+      if (returnToHub) {
+        setWorkspace('hub');
+      }
+      pushToast('info', 'Super Admin session locked.');
+    };
+
+    const reviewPlatformPayment = (paymentId: string, decision: 'Paid' | 'Rejected', note = '') => {
+    if (!adminBearerTokenRef.current || currentProfile.role !== 'super_admin') {
+      pushToast('error', 'Super Admin verification required.');
+      return;
+    }
     const reviewer = `${currentProfile.firstName} ${currentProfile.lastName || ''}`.trim();
     const now = new Date().toISOString();
     const target = platformPayments.find((p) => p.id === paymentId);
@@ -1470,53 +1713,45 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       }
     }
 
-    setAdminLogs((prev) => [
-      {
-        id: `log-${Date.now()}`,
-        actorName: reviewer,
-        action: decision === 'Paid' ? 'APPROVE_PLATFORM_PAYMENT' : 'REJECT_PLATFORM_PAYMENT',
-        targetType: 'platform_payment',
-        targetId: paymentId,
-        details: `${decision} $${target.amount.toFixed(2)} for ${target.shopName}`,
-        createdAt: now,
-      },
-      ...prev,
-    ]);
+    void recordAdminAudit({
+      action: decision === 'Paid' ? 'APPROVE_PLATFORM_PAYMENT' : 'REJECT_PLATFORM_PAYMENT',
+      targetType: 'platform_payment',
+      targetId: paymentId,
+      details: `${decision} $${target.amount.toFixed(2)} for ${target.shopName}${note ? ` (${note})` : ''}`,
+      severity: decision === 'Paid' ? 'info' : 'warning',
+    });
     pushToast('success', `Platform payment marked ${decision}.`);
   };
 
   const toggleShopStatusAdmin = (shopId: string, status: Shop['status']) => {
+    if (!adminBearerTokenRef.current || currentProfile.role !== 'super_admin') {
+      pushToast('error', 'Super Admin verification required.');
+      return;
+    }
     setShops((prev) => prev.map((s) => (s.id === shopId ? {...s, status} : s)));
-    setAdminLogs((prev) => [
-      {
-        id: `log-${Date.now()}`,
-        actorName: `${currentProfile.firstName} ${currentProfile.lastName || ''}`.trim(),
-        action: `SET_SHOP_STATUS_${status.toUpperCase()}`,
-        targetType: 'shop',
-        targetId: shopId,
-        details: `Updated shop status to ${status} (business data preserved)`,
-        createdAt: new Date().toISOString(),
-      },
-      ...prev,
-    ]);
+    void recordAdminAudit({
+      action: `SET_SHOP_STATUS_${status.toUpperCase()}`,
+      targetType: 'shop',
+      targetId: shopId,
+      details: `Updated shop status to ${status} (business data preserved)`,
+      severity: status === 'suspended' ? 'warning' : 'info',
+    });
     pushToast('info', `Shop status set to ${status}.`);
   };
 
   const updateShopAdmin = (shopId: string, patch: Partial<Shop>) => {
+    if (!adminBearerTokenRef.current || currentProfile.role !== 'super_admin') {
+      return {ok: false, error: 'Super Admin verification required.'};
+    }
     const res = updateShop(shopId, patch);
     if (res.ok) {
-      setAdminLogs((prev) => [
-        {
-          id: `log-${Date.now()}`,
-          actorName: `${currentProfile.firstName} ${currentProfile.lastName || ''}`.trim(),
-          action: 'ADMIN_EDIT_SHOP',
-          targetType: 'shop',
-          targetId: shopId,
-          details: `Super Admin updated shop details (${patch.slug || shopId})`,
-          createdAt: new Date().toISOString(),
-        },
-        ...prev,
-      ]);
+      void recordAdminAudit({
+        action: 'ADMIN_EDIT_SHOP',
+        targetType: 'shop',
+        targetId: shopId,
+        details: `Super Admin updated shop details (${patch.slug || shopId})`,
+        severity: 'warning',
+      });
     }
     return res;
   };
@@ -1539,9 +1774,21 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   };
 
   const resolveTicketAdmin = (ticketId: string, reply: string) => {
+    if (!adminBearerTokenRef.current || currentProfile.role !== 'super_admin') {
+      pushToast('error', 'Super Admin verification required.');
+      return;
+    }
+    const target = tickets.find((t) => t.id === ticketId);
     setTickets((prev) =>
       prev.map((t) => (t.id === ticketId ? {...t, status: 'resolved', reply} : t)),
     );
+    void recordAdminAudit({
+      action: 'RESOLVE_SUPPORT_TICKET',
+      targetType: 'support_ticket',
+      targetId: ticketId,
+      details: `Resolved ticket "${target?.subject || ticketId}" for ${target?.shopName || 'shop'}`,
+      severity: 'info',
+    });
     pushToast('success', 'Support ticket resolved.');
   };
 
@@ -1636,6 +1883,14 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         resolveTicketAdmin,
         markNotificationRead,
         simulateServerVersionBump,
+        adminVerified: Boolean(adminBearerToken && currentProfile.role === 'super_admin'),
+        adminSessionExpiresAt,
+        adminBootstrapStatus,
+        refreshAdminBootstrapStatus,
+        claimAdminBootstrap,
+        verifyAdminBootstrap,
+        lockAdminConsole,
+        recordAdminAudit,
         toasts,
         pushToast,
         dismissToast,

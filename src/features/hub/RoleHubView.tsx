@@ -32,11 +32,7 @@ export const RoleHubView: React.FC = () => {
     setWorkspace('owner');
   };
 
-  const launchAdmin = async () => {
-    const admin = profiles.find((p) => p.role === 'super_admin');
-    if (admin && currentProfile.id !== admin.id) {
-      await switchProfile(admin.id);
-    }
+  const launchAdmin = () => {
     setWorkspace('admin');
   };
 
