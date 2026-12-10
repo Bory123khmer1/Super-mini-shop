@@ -45,6 +45,12 @@ import {
   INITIAL_TICKETS,
   buildKhqrSvgDataUrl,
 } from './initialData.ts';
+import {
+  appendAuditLogToSupabase,
+  hydrateFromSupabase,
+  persistStateToSupabase,
+  type StateCollectionKey,
+} from './supabaseStore.ts';
 
 export interface SaltedScryptCredential {
   saltHex: string;
@@ -270,12 +276,37 @@ function loadDatabase(): DatabaseState {
   }
 }
 
-export const db: DatabaseState = loadDatabase();
+export const db: DatabaseState = createInitialState();
 
+let supabaseBackendActive = false;
 let persistChain: Promise<void> = Promise.resolve();
 
-export function persistDb(): Promise<void> {
-  persistChain = persistChain.then(() => {
+export function isSupabaseBackendActive(): boolean {
+  return supabaseBackendActive;
+}
+
+export async function initDatabase(): Promise<void> {
+  const defaults = createInitialState();
+  const result = await hydrateFromSupabase(defaults);
+  if (result.connected && result.state) {
+    Object.assign(db, result.state);
+    supabaseBackendActive = true;
+    console.log('SUPER MINI SHOP connected to Supabase PostgreSQL backend.');
+  } else {
+    Object.assign(db, loadDatabase());
+    supabaseBackendActive = false;
+  }
+}
+
+export function persistDb(changedKeys?: readonly StateCollectionKey[]): Promise<void> {
+  persistChain = persistChain.then(async () => {
+    if (supabaseBackendActive) {
+      const ok = await persistStateToSupabase(db, changedKeys);
+      if (ok) return;
+      console.warn('Supabase persist failed; retaining in-memory state.');
+      return;
+    }
+
     try {
       if (!fs.existsSync(DATA_DIR)) {
         fs.mkdirSync(DATA_DIR, {recursive: true});
@@ -301,7 +332,10 @@ export function appendAdminAudit(entry: Omit<AdminLog, 'id' | 'source' | 'create
   if (db.adminLogs.length > 2000) {
     db.adminLogs.length = 2000;
   }
-  void persistDb();
+  if (supabaseBackendActive) {
+    void appendAuditLogToSupabase(log);
+  }
+  void persistDb(['adminLogs']);
   return log;
 }
 

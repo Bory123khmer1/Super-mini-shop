@@ -27,6 +27,7 @@ import {
   createAutoShopRecord,
   db,
   hashSecretScrypt,
+  initDatabase,
   persistDb,
   safeEqualHex,
   safeEqualStrings,
@@ -236,6 +237,8 @@ function generateRecoveryPasscode(): string {
 }
 
 async function startServer() {
+  await initDatabase();
+
   const app = express();
   const httpServer = http.createServer(app);
   app.set('trust proxy', 1);
