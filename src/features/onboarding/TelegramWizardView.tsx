@@ -169,8 +169,7 @@ export const TelegramWizardView: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Only shown if user opened the bot page outside Telegram without WebApp user context
-  const [showBrowserTgPrompt, setShowBrowserTgPrompt] = useState(false);
+  // Fallback inputs shown immediately if user opened the bot page outside Telegram without WebApp user context
   const [fallbackTgId, setFallbackTgId] = useState('');
   const [fallbackTgUsername, setFallbackTgUsername] = useState('');
 
@@ -191,19 +190,29 @@ export const TelegramWizardView: React.FC = () => {
     }
   }, [ownerVerified, currentOwnerShop]);
 
-  // Auto-pull Telegram data on entry & auto-resume if this Telegram ID already created its 1-time shop.
+  // Auto-pull Telegram data on entry (including delayed WebApp hydration) & auto-resume if already bound.
   useEffect(() => {
-    if (autoCheckRanRef.current || (ownerVerified && currentOwnerShop)) return;
-    autoCheckRanRef.current = true;
+    if (ownerVerified && currentOwnerShop) return;
 
-    const detected = readTelegramContextFromBrowser();
-    if (detected) {
-      setPulledTgUser(detected);
-    }
+    const syncDetected = () => {
+      const detected = readTelegramContextFromBrowser();
+      if (detected) {
+        setPulledTgUser((prev) => prev || detected);
+      }
+      return detected;
+    };
 
-    if (detected?.initData) {
+    const initial = syncDetected();
+    const timers = [
+      window.setTimeout(syncDetected, 200),
+      window.setTimeout(syncDetected, 650),
+      window.setTimeout(syncDetected, 1300),
+    ];
+
+    if (!autoCheckRanRef.current && initial?.initData) {
+      autoCheckRanRef.current = true;
       setCheckingTelegram(true);
-      void authenticateTelegramWebApp(detected.initData, {checkOnly: true})
+      void authenticateTelegramWebApp(initial.initData, {checkOnly: true})
         .then((res) => {
           if (res.ok && res.alreadyBound && res.shop) {
             setCreatedShop(res.shop);
@@ -213,12 +222,16 @@ export const TelegramWizardView: React.FC = () => {
               username: res.user.username || `tg_${res.user.id}`,
               firstName: res.user.firstName,
               lastName: res.user.lastName,
-              initData: detected.initData,
+              initData: initial.initData,
             });
           }
         })
         .finally(() => setCheckingTelegram(false));
     }
+
+    return () => {
+      timers.forEach((id) => window.clearTimeout(id));
+    };
   }, [authenticateTelegramWebApp, ownerVerified, currentOwnerShop]);
 
   const handleConfirmShopType = async (e?: React.FormEvent) => {
@@ -226,12 +239,14 @@ export const TelegramWizardView: React.FC = () => {
     if (submitting) return;
     setErrorMsg(null);
 
-    const effectiveTgId = pulledTgUser?.id || fallbackTgId.trim();
-    const effectiveTgUser = (pulledTgUser?.username || fallbackTgUsername.trim()).replace(/^@/, '');
+    const effectiveTgId = (pulledTgUser?.id || fallbackTgId).trim();
+    const cleanFallbackUser = fallbackTgUsername.trim().replace(/^@/, '');
+    const effectiveTgUser =
+      (pulledTgUser?.username || cleanFallbackUser || (effectiveTgId ? `tg_${effectiveTgId}` : ''))
+        .replace(/^@/, '');
 
-    if (!effectiveTgId || !effectiveTgUser) {
-      setShowBrowserTgPrompt(true);
-      setErrorMsg('សូមបញ្ចូល Telegram ID និង @username ដើម្បីទាញទិន្នន័យ (ឬបើកតាម Telegram Bot ផ្ទាល់)។');
+    if (!effectiveTgId) {
+      setErrorMsg('សូមបញ្ចូល Telegram User ID ដើម្បីទាញទិន្នន័យ (ឬបើកតាម Telegram Bot ផ្ទាល់)។');
       return;
     }
 
@@ -241,7 +256,7 @@ export const TelegramWizardView: React.FC = () => {
         initData: pulledTgUser?.initData,
         telegramUserId: effectiveTgId,
         username: effectiveTgUser,
-        firstName: pulledTgUser?.firstName || effectiveTgUser,
+        firstName: pulledTgUser?.firstName || cleanFallbackUser || `Merchant ${effectiveTgId.slice(-4)}`,
         lastName: pulledTgUser?.lastName,
         shopTypeSlug: selectedShopType,
       });
@@ -407,11 +422,11 @@ export const TelegramWizardView: React.FC = () => {
               </div>
             )}
 
-            {/* Browser-only fallback inputs if opened outside Telegram Mini App */}
-            {showBrowserTgPrompt && !pulledTgUser && (
+            {/* Browser-only fallback inputs shown immediately if opened outside Telegram Mini App */}
+            {!pulledTgUser && !backendUnavailable && (
               <div className="rounded-2xl bg-[#f7f8ff] border border-[#e0e4fb] p-4 space-y-3 text-xs">
                 <p className="font-semibold text-[#4b5378]">
-                  មិនទាន់ភ្ជាប់តាម Telegram Bot ដោយផ្ទាល់ — សូមបញ្ចូល Telegram ID និង @username ដើម្បីទាញបង្កើតហាងតែម្តងគត់៖
+                  បើកពី Web Browser ក្រៅ Telegram — សូមបញ្ចូល Telegram ID របស់អ្នកដើម្បីភ្ជាប់បង្កើតហាងតែម្តងគត់ (បើបើកតាម Telegram Bot នឹងទាញ Auto)៖
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
@@ -427,7 +442,7 @@ export const TelegramWizardView: React.FC = () => {
                     />
                   </div>
                   <div>
-                    <label className="block font-semibold text-[#4b5378]">Telegram Account (@username) *</label>
+                    <label className="block font-semibold text-[#4b5378]">Telegram @username (Optional)</label>
                     <input
                       value={fallbackTgUsername}
                       onChange={(e) => {
@@ -443,15 +458,29 @@ export const TelegramWizardView: React.FC = () => {
             )}
 
             {errorMsg && (
-              <div className="flex items-start gap-2 rounded-2xl bg-rose-50 border border-rose-200 p-3 text-xs text-rose-800">
-                <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
-                <span>{errorMsg}</span>
+              <div className="rounded-2xl bg-rose-50 border border-rose-200 p-3 text-xs text-rose-800 space-y-2">
+                <div className="flex items-start gap-2">
+                  <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>{errorMsg}</span>
+                </div>
+                {errorMsg.includes('can only be used once') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      window.location.hash = '#/owner';
+                      setWorkspace('owner');
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-white px-3 py-1.5 font-bold text-[#544ee8] shadow-xs hover:bg-[#eef0ff]"
+                  >
+                    <Settings className="h-3.5 w-3.5" /> ចូលផ្ទាំង Admin ម្ចាស់ហាង (Shop Owner Sign In)
+                  </button>
+                )}
               </div>
             )}
 
             <button
               type="button"
-              disabled={submitting}
+              disabled={submitting || backendUnavailable || activeShopTypes.length === 0}
               onClick={() => void handleConfirmShopType()}
               className="soft-btn-primary w-full inline-flex items-center justify-center gap-2 min-h-[48px] rounded-full py-3 px-6 text-sm font-bold disabled:opacity-50"
             >

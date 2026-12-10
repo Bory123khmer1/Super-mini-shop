@@ -889,7 +889,18 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       }
     }
 
-    const tgUser = tgWebApp?.initDataUnsafe?.user;
+    let tgUser = tgWebApp?.initDataUnsafe?.user;
+    if (!tgUser?.id && signedInitData) {
+      try {
+        const initParams = new URLSearchParams(signedInitData);
+        const userJson = initParams.get('user');
+        if (userJson) {
+          tgUser = JSON.parse(userJson) as typeof tgUser;
+        }
+      } catch {
+        // Ignore malformed initData
+      }
+    }
     const resolvedTgId = override?.telegramUserId || (tgUser?.id ? String(tgUser.id) : undefined);
     const resolvedUsername =
       override?.username ||
