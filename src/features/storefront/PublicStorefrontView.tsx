@@ -1103,6 +1103,7 @@ export const PublicStorefrontView: React.FC = () => {
             <button
               type="button"
               onClick={() => {
+                window.location.hash = `#/shop/${encodeURIComponent(shop.slug)}`;
                 setSharedOrderRef(null);
                 setSubView('catalog');
               }}

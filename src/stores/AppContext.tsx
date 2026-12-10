@@ -802,51 +802,99 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       tgUser?.username ||
       (resolvedTgId ? `tg_${resolvedTgId}` : undefined);
 
-    try {
-      const res = await fetch('/api/owner/auth/auto-create-shop', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          telegramUserId: resolvedTgId,
-          username: resolvedUsername,
-          firstName: override?.firstName || tgUser?.first_name,
-          lastName: override?.lastName || tgUser?.last_name,
-          phone: override?.phone,
-          passcode: override?.passcode,
-          shopTypeSlug: override?.shopTypeSlug,
-        }),
-      });
-      const data = (await res.json()) as {
-        ok?: boolean;
-        token?: string;
-        profile?: Profile;
-        shop?: Shop;
-        recoveryCode?: string;
-        isNewShop?: boolean;
-        error?: string;
-      };
-      if (!res.ok || !data.token || !data.shop || !data.profile) {
-        pushToast('error', data.error || 'Could not auto-create shop.');
-        return {ok: false, error: data.error || 'Could not auto-create shop.'};
+    const payload = {
+      telegramUserId: resolvedTgId,
+      username: resolvedUsername,
+      firstName: override?.firstName || tgUser?.first_name,
+      lastName: override?.lastName || tgUser?.last_name,
+      phone: override?.phone,
+      passcode: override?.passcode,
+      shopTypeSlug: override?.shopTypeSlug,
+    };
+
+    let lastNetworkError = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetch('/api/owner/auth/auto-create-shop', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(payload),
+        });
+
+        const rawText = await res.text();
+        let data: {
+          ok?: boolean;
+          token?: string;
+          profile?: Profile;
+          shop?: Shop;
+          recoveryCode?: string;
+          isNewShop?: boolean;
+          error?: string;
+        } = {};
+        try {
+          data = rawText ? (JSON.parse(rawText) as typeof data) : {};
+        } catch {
+          if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < 2) {
+            await new Promise((r) => setTimeout(r, 500));
+            continue;
+          }
+          const msg = `Server returned unexpected response (${res.status}). Please try again.`;
+          pushToast('error', msg);
+          return {ok: false, error: msg};
+        }
+
+        if (!res.ok || !data.token || !data.shop || !data.profile) {
+          if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < 2) {
+            await new Promise((r) => setTimeout(r, 500));
+            continue;
+          }
+          const msg = data.error || `Could not auto-create shop (${res.status}).`;
+          pushToast('error', msg);
+          return {ok: false, error: msg};
+        }
+
+        ownerBearerTokenRef.current = data.token;
+        setOwnerBearerToken(data.token);
+        setOwnerProfile(data.profile);
+        setOwnerShopId(data.shop.id);
+        setOwnerRecoveryCode(data.recoveryCode || null);
+        setShops((prev) =>
+          prev.some((s) => s.id === data.shop!.id)
+            ? prev.map((s) => (s.id === data.shop!.id ? data.shop! : s))
+            : [data.shop!, ...prev],
+        );
+        setActiveStoreSlug(data.shop.slug);
+
+        try {
+          await Promise.all([
+            hydrateOwnerWorkspace(data.token),
+            refreshPublicBootstrap(),
+          ]);
+        } catch {
+          // Shop is already created and active; secondary refresh errors are non-fatal.
+        }
+
+        pushToast('success', `Shop "${data.shop.name.en}" auto-created!`);
+        return {
+          ok: true,
+          profile: data.profile,
+          shop: data.shop,
+          recoveryCode: data.recoveryCode,
+          isNewShop: true,
+        };
+      } catch {
+        lastNetworkError = true;
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 500));
+        }
       }
-      ownerBearerTokenRef.current = data.token;
-      setOwnerBearerToken(data.token);
-      setOwnerRecoveryCode(data.recoveryCode || null);
-      await Promise.all([
-        hydrateOwnerWorkspace(data.token),
-        refreshPublicBootstrap(),
-      ]);
-      pushToast('success', `Shop "${data.shop.name.en}" auto-created!`);
-      return {
-        ok: true,
-        profile: data.profile,
-        shop: data.shop,
-        recoveryCode: data.recoveryCode,
-        isNewShop: true,
-      };
-    } catch {
-      return {ok: false, error: 'Unable to reach server to create shop.'};
     }
+
+    const fallbackMsg = lastNetworkError
+      ? 'Cannot connect to server right now. Please refresh and try again.'
+      : 'Could not auto-create shop.';
+    pushToast('error', fallbackMsg);
+    return {ok: false, error: fallbackMsg};
   };
 
   const createShopFromWizard: AppContextValue['createShopFromWizard'] = async (shopInput, ownerMeta) => {

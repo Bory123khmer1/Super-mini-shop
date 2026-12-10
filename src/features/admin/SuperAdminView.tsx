@@ -255,7 +255,10 @@ export const SuperAdminView: React.FC = () => {
           <div className="soft-card-sm mx-auto max-w-4xl flex items-center justify-between px-4 py-2.5">
             <button
               type="button"
-              onClick={() => setWorkspace('hub')}
+              onClick={() => {
+                window.location.hash = '';
+                setWorkspace('hub');
+              }}
               className="text-xs font-semibold text-[#7880a0] hover:text-[#544ee8]"
             >
               ← {t('nav.hub')}
@@ -291,7 +294,10 @@ export const SuperAdminView: React.FC = () => {
               </div>
               <button
                 type="button"
-                onClick={() => setWorkspace('hub')}
+                onClick={() => {
+                  window.location.hash = '';
+                  setWorkspace('hub');
+                }}
                 aria-label="Return to Hub"
                 className="soft-icon-tile p-1.5"
               >
@@ -385,7 +391,10 @@ export const SuperAdminView: React.FC = () => {
                 <div className="flex items-center justify-between gap-2 pt-1">
                   <button
                     type="button"
-                    onClick={() => setWorkspace('hub')}
+                    onClick={() => {
+                      window.location.hash = '';
+                      setWorkspace('hub');
+                    }}
                     className="soft-btn-secondary rounded-full px-4 py-2.5 text-xs font-semibold"
                   >
                     Return to Hub
@@ -461,7 +470,10 @@ export const SuperAdminView: React.FC = () => {
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              onClick={() => setWorkspace('hub')}
+              onClick={() => {
+                window.location.hash = '';
+                setWorkspace('hub');
+              }}
               className="text-xs font-semibold text-[#7880a0] hover:text-[#544ee8] whitespace-nowrap shrink-0"
             >
               ← {t('nav.hub')}

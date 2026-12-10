@@ -1,10 +1,24 @@
 import React, {useEffect, useMemo, useState} from 'react';
-import {Copy, ExternalLink, KeyRound, Plus, QrCode, Trash2, Upload} from 'lucide-react';
+import {
+  Copy,
+  Download,
+  ExternalLink,
+  KeyRound,
+  Plus,
+  Printer,
+  QrCode,
+  Send,
+  Share2,
+  Smartphone,
+  Store,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 import {QRCodeSVG} from 'qrcode.react';
 import {EmptyState, StatusLabel} from '../../components/common/UIPrimitives';
 import {useTranslation} from '../../i18n';
 import {normalizeAdminLink} from '../../lib/orderLink';
-import {readValidatedImageFile, sanitizeSafeImageSrc} from '../../lib/sanitize';
+import {readValidatedImageFile, sanitizeSafeHref, sanitizeSafeImageSrc} from '../../lib/sanitize';
 import {useApp} from '../../stores/AppContext';
 import type {Locale, Shop, ShopTypeSlug, StockMovement} from '../../types';
 
@@ -395,6 +409,7 @@ export const OwnerReportsAndLinkModule: React.FC<{
     subscriptions,
     platformPayments,
     tickets,
+    systemSettings,
     updateShop,
     changeOwnerPassword,
     ownerRecoveryCode,
@@ -445,6 +460,17 @@ export const OwnerReportsAndLinkModule: React.FC<{
   const [confirmNewPass, setConfirmNewPass] = useState('');
   const [passUpdating, setPassUpdating] = useState(false);
 
+  // Telegram Mini App & Storefront QR Poster Generator state
+  const [qrLinkTarget, setQrLinkTarget] = useState<'telegram' | 'web'>('telegram');
+  const [miniAppShortName, setMiniAppShortName] = useState('');
+  const [posterHeadline, setPosterHeadline] = useState(() => pick(shop.name));
+  const [posterCallout, setPosterCallout] = useState(
+    'ស្កេន QR ដើម្បីទិញទំនិញក្នុង Telegram · Scan to Shop Instantly',
+  );
+  const [posterAccent, setPosterAccent] = useState('#544ee8');
+  const [posterQrSize, setPosterQrSize] = useState(200);
+  const [posterShowContact, setPosterShowContact] = useState(true);
+
   useEffect(() => {
     setShopTypeSlug(shop.shopTypeSlug);
     setNameKm(shop.name.km);
@@ -486,7 +512,18 @@ export const OwnerReportsAndLinkModule: React.FC<{
   const shopOrders = useMemo(() => orders.filter((o) => o.shopId === shop.id), [orders, shop.id]);
   const shopProducts = useMemo(() => products.filter((p) => p.shopId === shop.id), [products, shop.id]);
   const totalRevenue = shopOrders.filter((o) => o.status !== 'Cancelled').reduce((s, o) => s + o.total, 0);
-  const storefrontUrl = `${window.location.origin}/#/shop/${shop.slug}`;
+  const storefrontUrl = `${window.location.origin}/#/shop/${encodeURIComponent(shop.slug)}`;
+  const cleanBotHandle =
+    (systemSettings.botUsername || '@SuperMiniShopBot')
+      .trim()
+      .replace(/^https?:\/\/t\.me\//i, '')
+      .replace(/^@/, '')
+      .replace(/[^a-zA-Z0-9_]/g, '') || 'SuperMiniShopBot';
+  const cleanShortApp = miniAppShortName.trim().replace(/[^a-zA-Z0-9_]/g, '');
+  const telegramMiniAppUrl = cleanShortApp
+    ? `https://t.me/${cleanBotHandle}/${cleanShortApp}?startapp=shop_${encodeURIComponent(shop.slug)}`
+    : `https://t.me/${cleanBotHandle}?startapp=shop_${encodeURIComponent(shop.slug)}`;
+  const activeShareUrl = qrLinkTarget === 'telegram' ? telegramMiniAppUrl : storefrontUrl;
 
   if (section === 'reports') {
     const byStatus = ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'].map((st) => ({
@@ -534,53 +571,396 @@ export const OwnerReportsAndLinkModule: React.FC<{
   }
 
   if (section === 'shopLink') {
+    const shareMessage = `${pick(shop.name)}\n${posterCallout}\n${activeShareUrl}`;
+    const telegramShareHref = sanitizeSafeHref(
+      `https://t.me/share/url?url=${encodeURIComponent(activeShareUrl)}&text=${encodeURIComponent(`${pick(shop.name)} — ${posterCallout}`)}`,
+    );
+
+    const downloadPosterPng = async () => {
+      const svgEl = document.getElementById('owner-shop-qr');
+      if (!svgEl) return;
+      const svgMarkup = new XMLSerializer().serializeToString(svgEl);
+      const svgBlob = new Blob([svgMarkup], {type: 'image/svg+xml;charset=utf-8'});
+      const svgObjectUrl = URL.createObjectURL(svgBlob);
+
+      try {
+        const qrImg = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const img = new window.Image();
+          img.onload = () => resolve(img);
+          img.onerror = reject;
+          img.src = svgObjectUrl;
+        });
+
+        const canvas = document.createElement('canvas');
+        canvas.width = 900;
+        canvas.height = 1180;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        // Soft lavender background
+        ctx.fillStyle = '#eceffd';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        // White rounded card
+        const cardX = 64;
+        const cardY = 64;
+        const cardW = canvas.width - 128;
+        const cardH = canvas.height - 128;
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.roundRect(cardX, cardY, cardW, cardH, 42);
+        ctx.fill();
+
+        // Top accent bar
+        ctx.fillStyle = posterAccent;
+        ctx.beginPath();
+        ctx.roundRect(cardX, cardY, cardW, 180, [42, 42, 0, 0]);
+        ctx.fill();
+
+        // Badge label
+        ctx.fillStyle = 'rgba(255,255,255,0.22)';
+        ctx.beginPath();
+        ctx.roundRect(canvas.width / 2 - 140, cardY + 26, 280, 38, 19);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 20px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(
+          qrLinkTarget === 'telegram' ? 'TELEGRAM MINI APP SHOP' : 'DIRECT WEB STOREFRONT',
+          canvas.width / 2,
+          cardY + 52,
+        );
+
+        // Shop headline
+        ctx.font = 'bold 40px sans-serif';
+        ctx.fillText((posterHeadline || pick(shop.name)).slice(0, 32), canvas.width / 2, cardY + 124);
+
+        // Callout
+        ctx.fillStyle = '#4b5378';
+        ctx.font = '600 24px sans-serif';
+        ctx.fillText(posterCallout.slice(0, 52), canvas.width / 2, cardY + 245);
+
+        // QR Frame & QR SVG Image
+        const qrBoxSize = 480;
+        const qrBoxX = (canvas.width - qrBoxSize) / 2;
+        const qrBoxY = cardY + 295;
+        ctx.fillStyle = '#f7f8ff';
+        ctx.beginPath();
+        ctx.roundRect(qrBoxX, qrBoxY, qrBoxSize, qrBoxSize, 32);
+        ctx.fill();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.roundRect(qrBoxX + 28, qrBoxY + 28, qrBoxSize - 56, qrBoxSize - 56, 20);
+        ctx.fill();
+        ctx.drawImage(qrImg, qrBoxX + 44, qrBoxY + 44, qrBoxSize - 88, qrBoxSize - 88);
+
+        // Link pill
+        ctx.fillStyle = '#f4f6ff';
+        ctx.beginPath();
+        ctx.roundRect(cardX + 48, qrBoxY + qrBoxSize + 36, cardW - 96, 68, 18);
+        ctx.fill();
+        ctx.fillStyle = posterAccent;
+        ctx.font = 'bold 20px monospace';
+        const shortDisplay =
+          activeShareUrl.length > 52 ? `${activeShareUrl.slice(0, 49)}...` : activeShareUrl;
+        ctx.fillText(shortDisplay, canvas.width / 2, qrBoxY + qrBoxSize + 77);
+
+        // Contact footer
+        if (posterShowContact) {
+          ctx.fillStyle = '#7880a0';
+          ctx.font = '600 22px sans-serif';
+          ctx.fillText(
+            `${shop.telegramHandle || ''}  ·  ${shop.phone || ''}`.trim(),
+            canvas.width / 2,
+            cardY + cardH - 52,
+          );
+        }
+
+        const pngUrl = canvas.toDataURL('image/png');
+        const link = document.createElement('a');
+        link.href = pngUrl;
+        link.download = `${shop.slug}-${qrLinkTarget}-qr-poster.png`;
+        link.click();
+        pushToast('success', 'High-resolution QR poster PNG downloaded.');
+      } finally {
+        URL.revokeObjectURL(svgObjectUrl);
+      }
+    };
+
+    const downloadQrSvg = () => {
+      const svg = document.getElementById('owner-shop-qr');
+      if (!svg) return;
+      const blob = new Blob([svg.outerHTML], {type: 'image/svg+xml'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${shop.slug}-${qrLinkTarget}-qr.svg`;
+      a.click();
+      URL.revokeObjectURL(url);
+    };
+
     return (
-      <div className="max-w-xl space-y-6">
-        <h2 className="text-xl font-bold text-[#1e2547]">Shop Link & Storefront QR</h2>
-        <div className="soft-card p-6 text-center space-y-4">
-          <div className="soft-card-sm inline-block bg-white p-4">
-            <QRCodeSVG id="owner-shop-qr" value={storefrontUrl} size={180} bgColor="#FFFFFF" fgColor="#1E2547" />
+      <div className="space-y-6">
+        <div className="no-print flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-xl font-bold text-[#1e2547]">
+              Telegram Mini App & Shop QR Sharing Generator
+            </h2>
+            <p className="text-xs text-[#7880a0]">
+              Generate, customize, print, or share your direct Telegram Mini App shop QR poster.
+            </p>
           </div>
-          <div className="rounded-xl bg-[#f4f6ff] p-3 font-mono text-xs text-[#544ee8] break-all">{storefrontUrl}</div>
-          <div className="flex flex-wrap justify-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => {
-                navigator.clipboard?.writeText(storefrontUrl);
-                pushToast('success', 'Copied storefront URL.');
-              }}
-              className="soft-btn-secondary inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold"
-            >
-              <Copy className="h-3.5 w-3.5" /> Copy Link
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const svg = document.getElementById('owner-shop-qr');
-                if (!svg) return;
-                const blob = new Blob([svg.outerHTML], {type: 'image/svg+xml'});
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = `${shop.slug}-qr.svg`;
-                a.click();
-                URL.revokeObjectURL(url);
-              }}
-              className="soft-btn-secondary inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold"
-            >
-              <QrCode className="h-3.5 w-3.5" /> Download QR
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                window.location.hash = `#/shop/${encodeURIComponent(shop.slug)}`;
-                setActiveStoreSlug(shop.slug);
-                setWorkspace('storefront');
-              }}
+              onClick={() => window.print()}
               className="soft-btn-primary inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold"
             >
-              <ExternalLink className="h-3.5 w-3.5" /> Open Storefront
+              <Printer className="h-3.5 w-3.5" /> Print Poster
             </button>
+            <button
+              type="button"
+              onClick={() => void downloadPosterPng()}
+              className="soft-btn-secondary inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold"
+            >
+              <Download className="h-3.5 w-3.5" /> Download PNG Poster
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Controls Panel */}
+          <div className="no-print lg:col-span-6 soft-card p-5 sm:p-6 space-y-5 text-xs">
+            {/* Link Target Switch */}
+            <div className="space-y-2">
+              <div className="font-bold text-[#1e2547]">QR Destination Link</div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setQrLinkTarget('telegram')}
+                  className={`flex items-center gap-2.5 rounded-2xl p-3 text-left transition-all ${
+                    qrLinkTarget === 'telegram'
+                      ? 'bg-[#eef0ff] ring-2 ring-[#544ee8]'
+                      : 'bg-[#f7f8ff] hover:bg-[#eef0ff]/60'
+                  }`}
+                >
+                  <span className="soft-icon-tile-solid p-2 shrink-0">
+                    <Smartphone className="h-4 w-4" />
+                  </span>
+                  <div>
+                    <div className="font-bold text-[#1e2547]">Telegram Mini App</div>
+                    <div className="text-[11px] text-[#7880a0]">Direct startapp shop link</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQrLinkTarget('web')}
+                  className={`flex items-center gap-2.5 rounded-2xl p-3 text-left transition-all ${
+                    qrLinkTarget === 'web'
+                      ? 'bg-[#eef0ff] ring-2 ring-[#544ee8]'
+                      : 'bg-[#f7f8ff] hover:bg-[#eef0ff]/60'
+                  }`}
+                >
+                  <span className="soft-icon-tile p-2 shrink-0">
+                    <Store className="h-4 w-4" />
+                  </span>
+                  <div>
+                    <div className="font-bold text-[#1e2547]">Direct Web Shop</div>
+                    <div className="text-[11px] text-[#7880a0]">Browser storefront URL</div>
+                  </div>
+                </button>
+              </div>
+            </div>
+
+            {qrLinkTarget === 'telegram' && (
+              <div className="rounded-2xl bg-[#f7f8ff] p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-[#1e2547]">Telegram Bot Configuration</span>
+                  <span className="font-mono font-semibold text-[#544ee8]">@{cleanBotHandle}</span>
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#4b5378]">
+                    Mini App Short Name (optional — BotFather /newapp)
+                  </label>
+                  <input
+                    value={miniAppShortName}
+                    onChange={(e) => setMiniAppShortName(e.target.value)}
+                    placeholder="Leave blank for main bot (?startapp=...) or enter e.g. shop"
+                    className="mt-1 w-full rounded-xl bg-white px-3 py-2 font-mono text-xs text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Active Share URL + Actions */}
+            <div className="space-y-2">
+              <label className="block font-bold text-[#1e2547]">Generated Direct Shop Link</label>
+              <div className="rounded-xl bg-[#f4f6ff] p-3 font-mono text-[11px] text-[#544ee8] break-all">
+                {activeShareUrl}
+              </div>
+              <div className="flex flex-wrap gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(activeShareUrl);
+                    pushToast('success', 'Direct shop link copied to clipboard.');
+                  }}
+                  className="soft-btn-secondary inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 font-semibold"
+                >
+                  <Copy className="h-3.5 w-3.5" /> Copy Link
+                </button>
+                {telegramShareHref !== '#' && (
+                  <a
+                    href={telegramShareHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(shareMessage);
+                      pushToast('success', 'Opening Telegram share dialog.');
+                    }}
+                    className="soft-btn-secondary inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 font-semibold"
+                  >
+                    <Send className="h-3.5 w-3.5 text-[#544ee8]" /> Share on Telegram
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={downloadQrSvg}
+                  className="soft-btn-secondary inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 font-semibold"
+                >
+                  <QrCode className="h-3.5 w-3.5" /> Save SVG
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    window.location.hash = `#/shop/${encodeURIComponent(shop.slug)}`;
+                    setActiveStoreSlug(shop.slug);
+                    setWorkspace('storefront');
+                  }}
+                  className="soft-btn-secondary inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 font-semibold"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" /> Preview Shop
+                </button>
+              </div>
+            </div>
+
+            {/* Poster Customization */}
+            <div className="space-y-3 border-t border-[#eef0ff] pt-4">
+              <div className="font-bold text-[#1e2547] flex items-center gap-1.5">
+                <Share2 className="h-3.5 w-3.5 text-[#544ee8]" /> Customize Printable QR Poster
+              </div>
+              <div>
+                <label className="block font-semibold text-[#4b5378]">Poster Shop Title</label>
+                <input
+                  value={posterHeadline}
+                  onChange={(e) => setPosterHeadline(e.target.value)}
+                  maxLength={60}
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-sm text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#4b5378]">Scan Instruction / Callout</label>
+                <input
+                  value={posterCallout}
+                  onChange={(e) => setPosterCallout(e.target.value)}
+                  maxLength={90}
+                  className="mt-1 w-full rounded-xl bg-[#f4f6ff] px-3 py-2 text-xs text-[#1e2547] focus:outline-none focus:ring-2 focus:ring-[#5b5fef]/30"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
+                <div>
+                  <label className="block font-semibold text-[#4b5378] mb-1.5">Theme Color</label>
+                  <div className="flex items-center gap-2">
+                    {['#544ee8', '#1e2547', '#0f766e', '#b91c1c'].map((hex) => (
+                      <button
+                        key={hex}
+                        type="button"
+                        onClick={() => setPosterAccent(hex)}
+                        aria-label={`Select theme ${hex}`}
+                        className={`h-7 w-7 rounded-full transition-transform ${
+                          posterAccent === hex ? 'ring-2 ring-offset-2 ring-[#544ee8] scale-110' : ''
+                        }`}
+                        style={{backgroundColor: hex}}
+                      />
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#4b5378] mb-1">
+                    QR Code Size ({posterQrSize}px)
+                  </label>
+                  <input
+                    type="range"
+                    min={160}
+                    max={240}
+                    step={10}
+                    value={posterQrSize}
+                    onChange={(e) => setPosterQrSize(Number(e.target.value))}
+                    className="soft-slider w-full"
+                  />
+                </div>
+              </div>
+              <label className="flex items-center gap-2 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={posterShowContact}
+                  onChange={(e) => setPosterShowContact(e.target.checked)}
+                  className="accent-[#544ee8]"
+                />
+                <span className="font-semibold text-[#4b5378]">
+                  Show Telegram handle & phone on printed card
+                </span>
+              </label>
+            </div>
+          </div>
+
+          {/* Printable QR Poster Preview */}
+          <div className="lg:col-span-6 flex justify-center">
+            <div className="printable-qr-poster soft-card w-full max-w-md overflow-hidden bg-white text-center">
+              <div className="px-6 py-6 text-white" style={{backgroundColor: posterAccent}}>
+                <div className="inline-flex items-center gap-1.5 rounded-full bg-white/20 px-3 py-1 text-[10px] font-bold uppercase tracking-wider">
+                  <Smartphone className="h-3 w-3" />
+                  {qrLinkTarget === 'telegram' ? 'Telegram Mini App Shop' : 'Official Online Shop'}
+                </div>
+                <h3 className="mt-3 text-xl font-bold tracking-tight">
+                  {posterHeadline || pick(shop.name)}
+                </h3>
+                <p className="mt-1 text-xs opacity-90">
+                  /{shop.slug} · {shop.currency}
+                </p>
+              </div>
+
+              <div className="p-6 sm:p-7 space-y-5">
+                <p className="text-xs sm:text-sm font-semibold text-[#4b5378] leading-relaxed">
+                  {posterCallout}
+                </p>
+
+                <div className="inline-flex rounded-3xl bg-[#f4f6ff] p-4">
+                  <div className="rounded-2xl bg-white p-3 shadow-xs">
+                    <QRCodeSVG
+                      id="owner-shop-qr"
+                      value={activeShareUrl}
+                      size={posterQrSize}
+                      bgColor="#FFFFFF"
+                      fgColor="#1E2547"
+                      level="M"
+                    />
+                  </div>
+                </div>
+
+                <div className="rounded-xl bg-[#f4f6ff] px-3 py-2 font-mono text-[11px] font-semibold break-all" style={{color: posterAccent}}>
+                  {activeShareUrl}
+                </div>
+
+                {posterShowContact && (
+                  <div className="border-t border-[#eef0ff] pt-3 text-xs font-medium text-[#7880a0] flex flex-wrap items-center justify-center gap-3">
+                    {shop.telegramHandle && <span>Telegram: {shop.telegramHandle}</span>}
+                    {shop.phone && <span>Tel: {shop.phone}</span>}
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       </div>

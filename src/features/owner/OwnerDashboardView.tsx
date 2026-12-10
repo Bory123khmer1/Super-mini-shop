@@ -208,7 +208,10 @@ export const OwnerDashboardView: React.FC = () => {
           <div className="soft-card-sm mx-auto max-w-5xl flex items-center justify-between px-4 py-2.5">
             <button
               type="button"
-              onClick={() => setWorkspace('hub')}
+              onClick={() => {
+                window.location.hash = '';
+                setWorkspace('hub');
+              }}
               className="text-xs font-semibold text-[#7880a0] hover:text-[#544ee8]"
             >
               ← {t('nav.hub')}
@@ -339,7 +342,7 @@ export const OwnerDashboardView: React.FC = () => {
       <SyncBar />
 
       {/* Floating Header */}
-      <header className="sticky top-0 z-30 bg-[#eceffd]/90 backdrop-blur-md px-4 lg:px-6 pt-3 pb-2">
+      <header className="no-print sticky top-0 z-30 bg-[#eceffd]/90 backdrop-blur-md px-4 lg:px-6 pt-3 pb-2">
         <div className="soft-card-sm flex items-center justify-between gap-4 px-4 py-2.5">
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -352,7 +355,10 @@ export const OwnerDashboardView: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => setWorkspace('hub')}
+              onClick={() => {
+                window.location.hash = '';
+                setWorkspace('hub');
+              }}
               className="text-xs font-semibold text-[#7880a0] hover:text-[#544ee8] whitespace-nowrap shrink-0"
             >
               ← {t('nav.hub')}
@@ -473,7 +479,7 @@ export const OwnerDashboardView: React.FC = () => {
       <div className="flex flex-1 px-4 lg:px-6 gap-5 pt-2">
         {/* Soft White Sidebar */}
         <aside
-          className={`${
+          className={`no-print ${
             mobileMenuOpen ? 'fixed inset-y-0 left-0 z-40 block w-64 m-2' : 'hidden'
           } lg:block lg:w-56 shrink-0 soft-card p-3 overflow-y-auto h-fit lg:sticky lg:top-20`}
         >
@@ -561,6 +567,7 @@ export const OwnerDashboardView: React.FC = () => {
                   <div className="soft-card p-3 divide-y divide-[#f1f3fd]">
                     {[
                       {title: 'Shop Data', sub: `/shop/${currentOwnerShop.slug}`, tab: 'myShop' as OwnerTab},
+                      {title: 'Telegram Mini App QR', sub: 'Print & share shop poster', tab: 'shopLink' as OwnerTab},
                       {title: 'Inventory Rules', sub: `${shopProducts.length} active SKUs`, tab: 'inventory' as OwnerTab},
                       {title: 'Shipping Zones', sub: 'Delivery & pickup fees', tab: 'shipping' as OwnerTab},
                       {title: 'Payment Statements', sub: `${shopOrders.length} total orders`, tab: 'orders' as OwnerTab},
@@ -840,7 +847,7 @@ export const OwnerDashboardView: React.FC = () => {
       </div>
 
       {/* Mobile Bottom Navigation Bar */}
-      <nav className="fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md shadow-[0_-8px_24px_-8px_rgba(79,70,229,0.16)] lg:hidden">
+      <nav className="no-print fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md shadow-[0_-8px_24px_-8px_rgba(79,70,229,0.16)] lg:hidden">
         <div className="grid grid-cols-5 items-center h-16">
           {(
             [

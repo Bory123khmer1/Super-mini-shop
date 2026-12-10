@@ -11,14 +11,15 @@ import {AppProvider, useApp} from './stores/AppContext';
 const AppShell: React.FC = () => {
   const {workspace, setWorkspace, setActiveStoreSlug, setSharedOrderRef} = useApp();
 
-  // Support clean hash-based deep links like #/shop/<slug>, #/shop/<slug>/order/<orderNumber>?token=..., #/owner, #/admin, #/onboarding
+  // Support clean hash-based deep links (#/shop/<slug>, #/shop/<slug>/order/<orderNumber>?token=..., #/owner, #/admin, #/onboarding)
+  // and Telegram Mini App direct shop startapp links (?tgWebAppStartParam=shop_<slug> or WebApp.initDataUnsafe.start_param).
   useEffect(() => {
-    const syncFromHash = () => {
+    const syncFromLocation = () => {
       const hash = window.location.hash;
       if (hash.startsWith('#/shop/')) {
         const [pathPart, queryPart] = hash.replace('#/shop/', '').split('?');
         const parts = pathPart.split('/');
-        const slug = parts[0];
+        const slug = decodeURIComponent(parts[0] || '');
         if (slug) {
           setActiveStoreSlug(slug);
           setWorkspace('storefront');
@@ -33,21 +34,53 @@ const AppShell: React.FC = () => {
           } else {
             setSharedOrderRef(null);
           }
+          return;
         }
       } else if (hash === '#/owner') {
         setSharedOrderRef(null);
         setWorkspace('owner');
+        return;
       } else if (hash === '#/admin') {
         setSharedOrderRef(null);
         setWorkspace('admin');
+        return;
       } else if (hash === '#/onboarding') {
         setSharedOrderRef(null);
         setWorkspace('onboarding');
+        return;
+      }
+
+      // Check Telegram Mini App start_param or query param (?tgWebAppStartParam=shop_<slug> / ?startapp=shop_<slug> / ?shop=<slug>)
+      const searchParams = new URLSearchParams(window.location.search);
+      const tgStartParam =
+        (
+          window as Window & {
+            Telegram?: {
+              WebApp?: {
+                initDataUnsafe?: {
+                  start_param?: string;
+                };
+              };
+            };
+          }
+        ).Telegram?.WebApp?.initDataUnsafe?.start_param ||
+        searchParams.get('tgWebAppStartParam') ||
+        searchParams.get('startapp') ||
+        '';
+      const directShopQuery = searchParams.get('shop') || '';
+      const resolvedSlug = tgStartParam.startsWith('shop_')
+        ? tgStartParam.slice('shop_'.length)
+        : directShopQuery;
+
+      if (resolvedSlug) {
+        setSharedOrderRef(null);
+        setActiveStoreSlug(resolvedSlug);
+        setWorkspace('storefront');
       }
     };
-    syncFromHash();
-    window.addEventListener('hashchange', syncFromHash);
-    return () => window.removeEventListener('hashchange', syncFromHash);
+    syncFromLocation();
+    window.addEventListener('hashchange', syncFromLocation);
+    return () => window.removeEventListener('hashchange', syncFromLocation);
   }, [setActiveStoreSlug, setSharedOrderRef, setWorkspace]);
 
   return (

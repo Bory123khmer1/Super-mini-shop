@@ -23,7 +23,7 @@ export const SyncBar: React.FC = () => {
     <>
       {/* On mobile, stay completely hidden unless offline, syncing, or pending/conflict items exist */}
       <div
-        className={`${
+        className={`no-print ${
           needsAttention ? 'block' : 'hidden md:block'
         } border-b border-[#e0e4fb] bg-[#f4f6ff]/90 px-4 py-1.5 text-xs text-[#4b5378]`}
       >

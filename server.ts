@@ -5,7 +5,6 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import type {NextFunction, Request, Response} from 'express';
-import {createServer as createViteServer} from 'vite';
 import type {
   Banner,
   Category,
@@ -47,7 +46,7 @@ interface AuthTokenPayload {
   jti: string;
 }
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const ADMIN_TOKEN_TTL_MS = 1000 * 60 * 60 * 4; // 4 hours
 const OWNER_TOKEN_TTL_MS = 1000 * 60 * 60 * 24; // 24 hours
 const AUTH_RATE_WINDOW_MS = 1000 * 60 * 5; // 5 minutes
@@ -254,6 +253,10 @@ async function startServer() {
   // =========================================================================
   // 1. PUBLIC STOREFRONT & CHECKOUT ENDPOINTS (ZERO PII LEAKED)
   // =========================================================================
+  app.get('/api/health', (_req, res) => {
+    res.json({ok: true});
+  });
+
   app.get('/api/public/bootstrap', (_req, res) => {
     const activeShops = db.shops.filter((s) => s.status === 'active').map(sanitizePublicShop);
     const activeShopIds = new Set(activeShops.map((s) => s.id));
@@ -2395,7 +2398,22 @@ async function startServer() {
     res.json({ok: true, systemSettings: db.systemSettings, auditEntry});
   });
 
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({error: 'API route not found.'});
+  });
+
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    console.error('Unhandled server error:', err);
+    if (res.headersSent) return;
+    if (req.path.startsWith('/api/')) {
+      res.status(500).json({error: 'Internal server error.'});
+      return;
+    }
+    res.status(500).send('Internal server error.');
+  });
+
   if (process.env.NODE_ENV !== 'production') {
+    const {createServer: createViteServer} = await import('vite');
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
