@@ -176,11 +176,36 @@ export function getSupabaseAdminClient(): SupabaseClient | null {
   return adminClient;
 }
 
+const NULL_PAYLOAD_MARKER = '__sms_state_collection_null_v1__';
+
+function encodeStatePayload(value: unknown): unknown {
+  if (value === null || value === undefined) {
+    return {[NULL_PAYLOAD_MARKER]: true};
+  }
+
+  return value;
+}
+
+function decodeStatePayload(value: unknown): unknown {
+  if (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Object.keys(value).length === 1 &&
+    (value as Record<string, unknown>)[NULL_PAYLOAD_MARKER] === true
+  ) {
+    return null;
+  }
+
+  return value;
+}
+
 function buildStateRows(state: DatabaseState, keys: readonly StateCollectionKey[]) {
   const now = new Date().toISOString();
+
   return keys.map((key) => ({
     collection_key: key,
-    payload: state[key] ?? null,
+    payload: encodeStatePayload(state[key]),
     updated_at: now,
   }));
 }
