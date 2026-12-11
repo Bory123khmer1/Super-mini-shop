@@ -810,7 +810,7 @@ export async function hydrateFromSupabase(
     const byKey = new Map<string, unknown>();
     for (const row of rows) {
       if (typeof row.collection_key === 'string') {
-        byKey.set(row.collection_key, row.payload);
+       byKey.set(row.collection_key, decodeStatePayload(row.payload));
       }
     }
 
