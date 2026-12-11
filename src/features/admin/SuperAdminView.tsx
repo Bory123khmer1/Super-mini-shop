@@ -7,6 +7,7 @@ import {
   Bot,
   CheckCircle2,
   CreditCard,
+  Database,
   Download,
   Eye,
   EyeOff,
@@ -19,6 +20,7 @@ import {
   Menu,
   Pencil,
   QrCode,
+  RefreshCw,
   Search,
   Settings,
   ShieldAlert,
@@ -98,6 +100,9 @@ export const SuperAdminView: React.FC = () => {
     manageSubscriptionAdmin,
     resolveTicketAdmin,
     saveSystemSettingsAdmin,
+    storageStatus,
+    refreshStorageStatus,
+    syncAllDataToSupabase,
     adminVerified,
     adminSessionExpiresAt,
     adminBootstrapStatus,
@@ -2522,6 +2527,132 @@ export const SuperAdminView: React.FC = () => {
                       <div className="font-mono text-[#544ee8]">{platformQrAccountNumber}</div>
                     )}
                   </div>
+                </div>
+              </div>
+
+              {/* Supabase Database & Relational Sync Status Card */}
+              <div className="xl:col-span-12 rounded-xl border border-[#e3e7f8] bg-white p-6 space-y-5 text-sm">
+                <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#eef0ff] pb-4">
+                  <div className="flex items-start gap-3">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#eef0ff] text-[#544ee8]">
+                      <Database className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-base font-bold text-[#1e2547]">
+                        {bi('ការរក្សាទុកទិន្នន័យលើ Supabase PostgreSQL', 'Supabase PostgreSQL Storage & Sync')}
+                      </h3>
+                      <p className="mt-1 text-xs text-[#7880a0]">
+                        {bi(
+                          'ទិន្នន័យទាំង ២១ ផ្នែកត្រូវបានរក្សាទុកជា Collection (006) និងជា Table ឯកទេស ១៩ (007) ដោយស្វ័យប្រវត្តិ។',
+                          'All 21 platform collections automatically mirror into sms_state_collections (006) and 19 dedicated sms_* relational tables (007).',
+                        )}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={savingAction === 'refresh-storage' || savingAction === 'sync-supabase'}
+                      onClick={async () => {
+                        setSavingAction('refresh-storage');
+                        const diag = await refreshStorageStatus();
+                        setSavingAction(null);
+                        if (diag) {
+                          pushToast('info', bi('បានធ្វើបច្ចុប្បន្នភាពស្ថានភាព Supabase។', 'Supabase storage status refreshed.'));
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#dce1f5] bg-white px-3.5 py-2 text-xs font-semibold text-[#1e2547] hover:bg-[#f4f6fc] disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${savingAction === 'refresh-storage' ? 'animate-spin' : ''}`} />
+                      {bi('ពិនិត្យស្ថានភាព', 'Refresh Status')}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingAction === 'sync-supabase'}
+                      onClick={async () => {
+                        setSavingAction('sync-supabase');
+                        await syncAllDataToSupabase();
+                        setSavingAction(null);
+                      }}
+                      className="soft-btn-primary inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                    >
+                      <Database className="h-3.5 w-3.5" />
+                      {savingAction === 'sync-supabase'
+                        ? bi('កំពុងធ្វើសមកាលកម្ម...', 'Syncing...')
+                        : bi('Sync ទិន្នន័យទាំងអស់ទៅ Supabase', 'Sync All Data to Supabase')}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                  <div className="rounded-lg border border-[#e3e7f8] bg-[#f8f9fd] p-3.5">
+                    <div className="text-[#7880a0]">{bi('ទីតាំងរក្សាទុកបច្ចុប្បន្ន', 'Active Backend Storage')}</div>
+                    <div className="mt-1 font-bold text-[#1e2547]">
+                      {storageStatus?.storage === 'supabase' ? 'Supabase PostgreSQL' : 'Local JSON (data/db.json)'}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-[#e3e7f8] bg-[#f8f9fd] p-3.5">
+                    <div className="text-[#7880a0]">{bi('ការកំណត់ Server Env Vars', 'Server Env Configured')}</div>
+                    <div className="mt-1 font-bold text-[#1e2547]">
+                      {storageStatus?.supabaseConfigured
+                        ? bi('បានកំណត់ (SUPABASE_URL + SERVICE_ROLE)', 'Configured')
+                        : bi('មិនទាន់កំណត់នៅលើ Server', 'Not Configured')}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-[#e3e7f8] bg-[#f8f9fd] p-3.5">
+                    <div className="text-[#7880a0]">{bi('តារាង Relational (007)', 'Relational Tables (007)')}</div>
+                    <div className="mt-1 font-bold text-[#1e2547]">
+                      {storageStatus?.relationalTablesActive
+                        ? bi('សកម្ម (19 sms_* tables)', 'Active (19 sms_* tables)')
+                        : storageStatus?.storage === 'supabase'
+                          ? bi('រង់ចាំ Run SQL 007', 'Pending 007 SQL')
+                          : bi('មិនទាន់ភ្ជាប់', 'Standby')}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-[#e3e7f8] bg-[#f8f9fd] p-3.5">
+                    <div className="text-[#7880a0]">{bi('Sync ចុងក្រោយ', 'Last Supabase Sync')}</div>
+                    <div className="mt-1 font-bold text-[#1e2547] tabular-nums">
+                      {storageStatus?.lastSupabaseSyncAt ? formatDate(storageStatus.lastSupabaseSyncAt) : '—'}
+                    </div>
+                  </div>
+                </div>
+
+                {storageStatus?.error && (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+                    {storageStatus.error}
+                  </div>
+                )}
+
+                <div>
+                  <div className="mb-2.5 text-xs font-semibold text-[#4b5378]">
+                    {bi('ចំនួនទិន្នន័យសរុបក្នុងប្រព័ន្ធ (Synced Collections)', 'Live Record Counts')}
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5 text-xs">
+                    {[
+                      {key: 'shops', label: bi('ហាង', 'Shops')},
+                      {key: 'profiles', label: bi('ម្ចាស់ហាង', 'Profiles')},
+                      {key: 'categories', label: bi('ប្រភេទ', 'Categories')},
+                      {key: 'products', label: bi('ទំនិញ', 'Products')},
+                      {key: 'orders', label: bi('ការកម្ម៉ង់', 'Orders')},
+                      {key: 'customers', label: bi('អតិថិជន', 'Customers')},
+                      {key: 'subscriptions', label: bi('កញ្ចប់សេវា', 'Subscriptions')},
+                      {key: 'adminLogs', label: bi('កំណត់ហេតុ', 'Audit Logs')},
+                    ].map((item) => (
+                      <div key={item.key} className="rounded-lg border border-[#eef0ff] bg-[#fcfcff] px-3 py-2.5">
+                        <div className="text-[11px] text-[#7880a0]">{item.label}</div>
+                        <div className="mt-0.5 text-sm font-bold tabular-nums text-[#1e2547]">
+                          {storageStatus?.counts?.[item.key] ?? 0}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-[#e3e7f8] bg-[#f8f9fd] px-4 py-3 text-xs text-[#4b5378]">
+                  {bi(
+                    'ចំណាំសុវត្ថិភាព៖ សូមកំណត់ SUPABASE_URL និង SUPABASE_SERVICE_ROLE_KEY នៅក្នុង Server Environment Variables ហើយដំណើរការឯកសារ supabase/migrations/006_app_backend_store.sql និង 007_relational_sync_tables.sql នៅក្នុង Supabase SQL Editor។',
+                    'Security note: Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in your server environment variables and run supabase/migrations/006_app_backend_store.sql + 007_relational_sync_tables.sql in the Supabase SQL Editor.',
+                  )}
                 </div>
               </div>
             </div>

@@ -25,6 +25,7 @@ import {
   createAutoShopRecord,
   db,
   enforceSubscriptionExpiries,
+  getStorageDiagnostics,
   hashSecretScrypt,
   isSupabaseBackendActive,
   persistDb,
@@ -34,6 +35,7 @@ import {
   sanitizeImageValue,
   sanitizePublicSystemSettings,
   slugify,
+  syncAllDataToSupabase,
   syncDatabaseFromSupabaseIfNeeded,
 } from './store.ts';
 
@@ -458,9 +460,12 @@ export function createApiApp(): express.Express {
   // 1. PUBLIC STOREFRONT & CHECKOUT ENDPOINTS (ZERO PII LEAKED)
   // =========================================================================
   app.get('/api/health', (_req, res) => {
+    const diag = getStorageDiagnostics();
     res.json({
       ok: true,
       storage: isSupabaseBackendActive() ? 'supabase' : 'local',
+      supabaseConfigured: diag.supabaseConfigured,
+      relationalTablesActive: diag.relationalTablesActive,
       runtime: IS_VERCEL ? 'vercel' : 'node',
     });
   });
@@ -2964,6 +2969,29 @@ export function createApiApp(): express.Express {
     });
     await persistDb();
     res.json({ok: true, systemSettings: db.systemSettings, auditEntry});
+  });
+
+  app.get('/api/admin/storage/status', requireSuperAdminBearer, (_req, res) => {
+    res.json({ok: true, ...getStorageDiagnostics()});
+  });
+
+  app.post('/api/admin/storage/sync-supabase', requireSuperAdminBearer, async (req, res) => {
+    const session = (req as Request & {adminSession?: AuthTokenPayload}).adminSession!;
+    const result = await syncAllDataToSupabase();
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    const auditEntry = appendAdminAudit({
+      actorName: session.actorName,
+      action: 'SUPABASE_FULL_SYNC',
+      targetType: 'database',
+      targetId: 'supabase',
+      details: `Synced ${result.collectionsSynced} collections and ${result.relationalTablesSynced} relational tables to Supabase`,
+      severity: 'info',
+    });
+    await persistDb(['adminLogs']);
+    res.json({...result, auditEntry});
   });
 
   app.all('/api/*', (_req, res) => {

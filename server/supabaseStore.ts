@@ -31,7 +31,38 @@ export type StateCollectionKey = (typeof STATE_COLLECTION_KEYS)[number];
 const STATE_TABLE = 'sms_state_collections';
 const AUDIT_TABLE = 'sms_admin_audit_logs';
 
+const RELATIONAL_TABLE_MAP: Record<Exclude<StateCollectionKey, 'adminLogs'>, string> = {
+  systemSettings: 'sms_system_settings',
+  adminBootstrap: 'sms_auth_credentials',
+  ownerCredentials: 'sms_auth_credentials',
+  shopTypes: 'sms_shop_types',
+  plans: 'sms_plans',
+  profiles: 'sms_profiles',
+  shops: 'sms_shops',
+  categories: 'sms_categories',
+  products: 'sms_products',
+  stockMovements: 'sms_stock_movements',
+  customers: 'sms_customers',
+  shippingMethods: 'sms_shipping_methods',
+  deliveryZones: 'sms_delivery_zones',
+  coupons: 'sms_coupons',
+  banners: 'sms_banners',
+  orders: 'sms_orders',
+  subscriptions: 'sms_subscriptions',
+  platformPayments: 'sms_platform_payments',
+  notifications: 'sms_notifications',
+  tickets: 'sms_support_tickets',
+};
+
 let adminClient: SupabaseClient | null | undefined;
+let relationalTablesActive = false;
+let warnedMissing007 = false;
+
+function isMissingTableError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = String((error as {code?: unknown}).code || '');
+  return code === '42P01' || code === 'PGRST205';
+}
 
 function resolveValidatedSupabaseUrl(): string | null {
   const raw = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
@@ -53,6 +84,14 @@ function resolveValidatedSupabaseUrl(): string | null {
     console.warn('Invalid SUPABASE_URL / VITE_SUPABASE_URL format.');
     return null;
   }
+}
+
+export function isSupabaseConfigured(): boolean {
+  return Boolean(resolveValidatedSupabaseUrl() && (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim());
+}
+
+export function isRelationalTablesActive(): boolean {
+  return relationalTablesActive;
 }
 
 export function getSupabaseAdminClient(): SupabaseClient | null {
@@ -87,6 +126,551 @@ function buildStateRows(state: DatabaseState, keys: readonly StateCollectionKey[
   }));
 }
 
+async function upsertRowsChunked(
+  client: SupabaseClient,
+  table: string,
+  rows: Record<string, unknown>[],
+  onConflict = 'id',
+): Promise<{ok: boolean; missingTable?: boolean; error?: string}> {
+  const chunkSize = 100;
+  for (let i = 0; i < rows.length; i += chunkSize) {
+    const chunk = rows.slice(i, i + chunkSize);
+    const {error} = await client.from(table).upsert(chunk, {onConflict});
+    if (error) {
+      if (isMissingTableError(error)) {
+        return {ok: false, missingTable: true, error: error.message};
+      }
+      return {ok: false, error: error.message};
+    }
+  }
+  return {ok: true};
+}
+
+async function reconcileTableRows(
+  client: SupabaseClient,
+  table: string,
+  rows: Record<string, unknown>[],
+  options: {deleteStale?: boolean; stalePrefix?: string} = {},
+): Promise<{ok: boolean; missingTable?: boolean; error?: string}> {
+  if (rows.length > 0) {
+    const up = await upsertRowsChunked(client, table, rows);
+    if (!up.ok) return up;
+  }
+
+  if (options.deleteStale !== false) {
+    const {data: existing, error: selErr} = await client.from(table).select('id');
+    if (selErr) {
+      if (isMissingTableError(selErr)) {
+        return {ok: false, missingTable: true, error: selErr.message};
+      }
+      return {ok: false, error: selErr.message};
+    }
+    const keepIds = new Set(rows.map((r) => String(r.id)));
+    const staleIds = (existing || [])
+      .map((r) => String((r as {id?: unknown}).id || ''))
+      .filter((id) => {
+        if (!id || keepIds.has(id)) return false;
+        if (options.stalePrefix && !id.startsWith(options.stalePrefix)) return false;
+        return true;
+      });
+    if (staleIds.length > 0) {
+      for (let i = 0; i < staleIds.length; i += 100) {
+        const slice = staleIds.slice(i, i + 100);
+        const {error: delErr} = await client.from(table).delete().in('id', slice);
+        if (delErr) {
+          return {ok: false, error: delErr.message};
+        }
+      }
+    }
+  }
+
+  return {ok: true};
+}
+
+function buildRelationalRowsForKey(
+  state: DatabaseState,
+  key: StateCollectionKey,
+): {table: string; rows: Record<string, unknown>[]; deleteStale: boolean; stalePrefix?: string} | null {
+  const now = new Date().toISOString();
+
+  switch (key) {
+    case 'systemSettings':
+      return {
+        table: RELATIONAL_TABLE_MAP.systemSettings,
+        deleteStale: false,
+        rows: [
+          {
+            id: 'global',
+            bot_username: state.systemSettings.botUsername || '@SuperMiniShopBot',
+            default_exchange_rate: state.systemSettings.defaultExchangeRate || 4100,
+            rate_limit_per_min: state.systemSettings.rateLimitPerMin || 20,
+            free_trial_days: state.systemSettings.freeTrialDays || 14,
+            platform_qr_bank_name: state.systemSettings.platformQrBankName || null,
+            platform_qr_account_name: state.systemSettings.platformQrAccountName || null,
+            platform_qr_account_number: state.systemSettings.platformQrAccountNumber || null,
+            platform_qr_image_url: state.systemSettings.platformQrImageUrl || null,
+            super_admin_telegram_chat_id: state.systemSettings.superAdminTelegramChatId || null,
+            super_admin_telegram_handle: state.systemSettings.superAdminTelegramHandle || null,
+            raw_payload: state.systemSettings,
+            updated_at: now,
+          },
+        ],
+      };
+
+    case 'adminBootstrap': {
+      const rows: Record<string, unknown>[] = [];
+      if (state.adminBootstrap) {
+        rows.push({
+          id: 'admin_bootstrap:global',
+          kind: 'admin_bootstrap',
+          salt_hex: state.adminBootstrap.saltHex,
+          hash_hex: state.adminBootstrap.hashHex,
+          claimed_by: state.adminBootstrap.claimedBy,
+          claimed_at: state.adminBootstrap.claimedAt,
+          updated_at: state.adminBootstrap.updatedAt || now,
+        });
+      }
+      return {
+        table: RELATIONAL_TABLE_MAP.adminBootstrap,
+        deleteStale: true,
+        stalePrefix: 'admin_bootstrap:',
+        rows,
+      };
+    }
+
+    case 'ownerCredentials': {
+      const rows = Object.entries(state.ownerCredentials || {}).map(([profileId, cred]) => ({
+        id: `owner:${profileId}`,
+        kind: 'owner_password',
+        salt_hex: cred.saltHex,
+        hash_hex: cred.hashHex,
+        claimed_by: profileId,
+        claimed_at: cred.updatedAt || now,
+        updated_at: cred.updatedAt || now,
+      }));
+      return {
+        table: RELATIONAL_TABLE_MAP.ownerCredentials,
+        deleteStale: true,
+        stalePrefix: 'owner:',
+        rows,
+      };
+    }
+
+    case 'shopTypes':
+      return {
+        table: RELATIONAL_TABLE_MAP.shopTypes,
+        deleteStale: true,
+        rows: state.shopTypes.map((st) => ({
+          id: st.id,
+          slug: st.slug,
+          name_km: st.name.km,
+          name_en: st.name.en,
+          description_km: st.description.km || '',
+          description_en: st.description.en || '',
+          attribute_schema: st.attributeSchema || [],
+          regulatory_note: st.regulatoryNote || null,
+          active: st.active !== false,
+          updated_at: now,
+        })),
+      };
+
+    case 'plans':
+      return {
+        table: RELATIONAL_TABLE_MAP.plans,
+        deleteStale: true,
+        rows: state.plans.map((pl) => ({
+          id: pl.id,
+          code: pl.code,
+          name_km: pl.name.km,
+          name_en: pl.name.en,
+          price_monthly: pl.priceMonthly,
+          product_limit: pl.productLimit,
+          offline_sync_enabled: pl.offlineSyncEnabled,
+          custom_banners_limit: pl.customBannersLimit,
+          description_km: pl.description.km || '',
+          description_en: pl.description.en || '',
+          active: pl.active !== false,
+          updated_at: now,
+        })),
+      };
+
+    case 'profiles':
+      return {
+        table: RELATIONAL_TABLE_MAP.profiles,
+        deleteStale: true,
+        rows: state.profiles.map((p) => ({
+          id: p.id,
+          telegram_user_id: p.telegramUserId,
+          username: p.username,
+          first_name: p.firstName,
+          last_name: p.lastName || null,
+          phone: p.phone || null,
+          role: p.role,
+          created_at: p.createdAt || now,
+          updated_at: now,
+        })),
+      };
+
+    case 'shops':
+      return {
+        table: RELATIONAL_TABLE_MAP.shops,
+        deleteStale: true,
+        rows: state.shops.map((s) => ({
+          id: s.id,
+          owner_id: s.ownerId,
+          shop_type_slug: s.shopTypeSlug,
+          slug: s.slug,
+          name_km: s.name.km,
+          name_en: s.name.en,
+          description_km: s.description.km || '',
+          description_en: s.description.en || '',
+          logo_text: s.logoText || 'SM',
+          logo_url: s.logoUrl || null,
+          banner_url: s.bannerUrl || null,
+          default_language: s.defaultLanguage || 'km',
+          currency: s.currency || 'USD',
+          exchange_rate: s.exchangeRate || 4100,
+          status: s.status || 'active',
+          disabled_reason: s.disabledReason || null,
+          phone: s.phone || '',
+          telegram_handle: s.telegramHandle || '',
+          address: s.address || '',
+          payment_qr_account_name: s.paymentQrAccountName || '',
+          payment_qr_bank_name: s.paymentQrBankName || '',
+          payment_qr_payload: s.paymentQrPayload || '',
+          payment_qr_image_url: s.paymentQrImageUrl || null,
+          admin_order_link: s.adminOrderLink || null,
+          auto_send_telegram_order_summary: s.autoSendTelegramOrderSummary !== false,
+          cod_enabled: s.codEnabled !== false,
+          admin_link_enabled: s.adminLinkEnabled !== false,
+          qr_enabled: s.qrEnabled !== false,
+          subscription_id: s.subscriptionId || '',
+          created_at: s.createdAt || now,
+          updated_at: now,
+        })),
+      };
+
+    case 'categories':
+      return {
+        table: RELATIONAL_TABLE_MAP.categories,
+        deleteStale: true,
+        rows: state.categories.map((c) => ({
+          id: c.id,
+          shop_id: c.shopId,
+          name_km: c.name.km,
+          name_en: c.name.en,
+          sort_order: c.sortOrder || 0,
+          active: c.active !== false,
+          updated_at: now,
+        })),
+      };
+
+    case 'products':
+      return {
+        table: RELATIONAL_TABLE_MAP.products,
+        deleteStale: true,
+        rows: state.products.map((p) => ({
+          id: p.id,
+          shop_id: p.shopId,
+          category_id: p.categoryId || '',
+          name_km: p.name.km,
+          name_en: p.name.en,
+          description_km: p.description.km || '',
+          description_en: p.description.en || '',
+          sku: p.sku || '',
+          main_image: p.mainImage || '',
+          additional_images: p.additionalImages || [],
+          regular_price: p.regularPrice,
+          sale_price: p.salePrice ?? null,
+          stock: p.stock || 0,
+          low_stock_threshold: p.lowStockThreshold ?? 5,
+          status: p.status || 'active',
+          featured: Boolean(p.featured),
+          attributes: p.attributes || {},
+          variants: p.variants || [],
+          version: p.version || 1,
+          is_offline_draft: Boolean(p.isOfflineDraft),
+          deleted_at: p.deletedAt || null,
+          created_at: p.createdAt || now,
+          updated_at: p.updatedAt || now,
+        })),
+      };
+
+    case 'stockMovements':
+      return {
+        table: RELATIONAL_TABLE_MAP.stockMovements,
+        deleteStale: true,
+        rows: state.stockMovements.map((m) => ({
+          id: m.id,
+          shop_id: m.shopId,
+          product_id: m.productId,
+          product_name: m.productName || '',
+          variant_id: m.variantId || null,
+          variant_name: m.variantName || null,
+          movement_type: m.movementType,
+          quantity: m.quantity,
+          reference: m.reference || '',
+          created_by: m.createdBy || '',
+          created_at: m.createdAt || now,
+        })),
+      };
+
+    case 'customers':
+      return {
+        table: RELATIONAL_TABLE_MAP.customers,
+        deleteStale: true,
+        rows: state.customers.map((c) => ({
+          id: c.id,
+          shop_id: c.shopId,
+          name: c.name,
+          phone: c.phone,
+          province: c.province || '',
+          district: c.district || '',
+          address: c.address || '',
+          orders_count: c.ordersCount || 0,
+          total_spent: c.totalSpent || 0,
+          last_order_at: c.lastOrderAt || now,
+        })),
+      };
+
+    case 'shippingMethods':
+      return {
+        table: RELATIONAL_TABLE_MAP.shippingMethods,
+        deleteStale: true,
+        rows: state.shippingMethods.map((m) => ({
+          id: m.id,
+          shop_id: m.shopId,
+          type: m.type,
+          name_km: m.name.km,
+          name_en: m.name.en,
+          base_fee: m.baseFee || 0,
+          notes: m.notes || '',
+          active: m.active !== false,
+        })),
+      };
+
+    case 'deliveryZones':
+      return {
+        table: RELATIONAL_TABLE_MAP.deliveryZones,
+        deleteStale: true,
+        rows: state.deliveryZones.map((z) => ({
+          id: z.id,
+          shop_id: z.shopId,
+          province: z.province,
+          district: z.district,
+          fee: z.fee || 0,
+          estimated_time: z.estimatedTime || '',
+          active: z.active !== false,
+        })),
+      };
+
+    case 'coupons':
+      return {
+        table: RELATIONAL_TABLE_MAP.coupons,
+        deleteStale: true,
+        rows: state.coupons.map((c) => ({
+          id: c.id,
+          shop_id: c.shopId,
+          code: c.code,
+          discount_type: c.discountType,
+          discount_value: c.discountValue,
+          min_order_amount: c.minOrderAmount || 0,
+          max_uses: c.maxUses || 100,
+          used_count: c.usedCount || 0,
+          expires_at: c.expiresAt || now,
+          active: c.active !== false,
+        })),
+      };
+
+    case 'banners':
+      return {
+        table: RELATIONAL_TABLE_MAP.banners,
+        deleteStale: true,
+        rows: state.banners.map((b) => ({
+          id: b.id,
+          shop_id: b.shopId,
+          title_km: b.title.km,
+          title_en: b.title.en,
+          subtitle_km: b.subtitle.km || '',
+          subtitle_en: b.subtitle.en || '',
+          image_url: b.imageUrl || '',
+          cta_label_km: b.ctaLabel.km || '',
+          cta_label_en: b.ctaLabel.en || '',
+          active: b.active !== false,
+          sort_order: b.sortOrder || 0,
+        })),
+      };
+
+    case 'orders':
+      return {
+        table: RELATIONAL_TABLE_MAP.orders,
+        deleteStale: true,
+        rows: state.orders.map((o) => ({
+          id: o.id,
+          shop_id: o.shopId,
+          order_number: o.orderNumber,
+          tracking_token: o.trackingToken,
+          customer_name: o.customerName,
+          customer_phone: o.customerPhone,
+          customer_telegram: o.customerTelegram || null,
+          delivery_address: o.deliveryAddress || '',
+          province: o.province || '',
+          district: o.district || '',
+          notes: o.notes || null,
+          shipping_method_id: o.shippingMethodId || '',
+          shipping_method_name: o.shippingMethodName || '',
+          coupon_code: o.couponCode || null,
+          subtotal: o.subtotal,
+          shipping_fee: o.shippingFee || 0,
+          discount_amount: o.discountAmount || 0,
+          total: o.total,
+          status: o.status,
+          payment_method: o.paymentMethod,
+          payment_status: o.paymentStatus,
+          receipt_image_data: o.receiptImageData || null,
+          receipt_uploaded_at: o.receiptUploadedAt || null,
+          telegram_dispatch_at: o.telegramDispatchAt || null,
+          verified_by: o.verifiedBy || null,
+          verified_at: o.verifiedAt || null,
+          verification_note: o.verificationNote || null,
+          idempotency_key: o.idempotencyKey || '',
+          items: o.items || [],
+          history: o.history || [],
+          created_at: o.createdAt || now,
+          updated_at: o.updatedAt || now,
+        })),
+      };
+
+    case 'subscriptions':
+      return {
+        table: RELATIONAL_TABLE_MAP.subscriptions,
+        deleteStale: true,
+        rows: state.subscriptions.map((sub) => ({
+          id: sub.id,
+          shop_id: sub.shopId,
+          plan_id: sub.planId,
+          status: sub.status,
+          is_trial: Boolean(sub.isTrial),
+          starts_at: sub.startsAt || now,
+          ends_at: sub.endsAt || now,
+        })),
+      };
+
+    case 'platformPayments':
+      return {
+        table: RELATIONAL_TABLE_MAP.platformPayments,
+        deleteStale: true,
+        rows: state.platformPayments.map((pp) => ({
+          id: pp.id,
+          shop_id: pp.shopId,
+          shop_name: pp.shopName || '',
+          subscription_id: pp.subscriptionId || '',
+          plan_id: pp.planId || null,
+          plan_name: pp.planName || '',
+          amount: pp.amount,
+          status: pp.status,
+          receipt_preview: pp.receiptPreview || null,
+          submitted_at: pp.submittedAt || now,
+          reviewed_by: pp.reviewedBy || null,
+          reviewed_at: pp.reviewedAt || null,
+          note: pp.note || null,
+          telegram_notified: Boolean(pp.telegramNotified),
+        })),
+      };
+
+    case 'notifications':
+      return {
+        table: RELATIONAL_TABLE_MAP.notifications,
+        deleteStale: true,
+        rows: state.notifications.map((n) => ({
+          id: n.id,
+          shop_id: n.shopId || null,
+          channel: n.channel || 'in_app',
+          type: n.type,
+          title_km: n.title.km,
+          title_en: n.title.en,
+          message_km: n.message.km,
+          message_en: n.message.en,
+          read: Boolean(n.read),
+          event_key: n.eventKey || '',
+          order_id: n.orderId || null,
+          action_url: n.actionUrl || null,
+          action_payload: n.actionPayload || null,
+          created_at: n.createdAt || now,
+        })),
+      };
+
+    case 'tickets':
+      return {
+        table: RELATIONAL_TABLE_MAP.tickets,
+        deleteStale: true,
+        rows: state.tickets.map((t) => ({
+          id: t.id,
+          shop_id: t.shopId,
+          shop_name: t.shopName || '',
+          subject: t.subject,
+          message: t.message,
+          status: t.status || 'open',
+          reply: t.reply || null,
+          created_at: t.createdAt || now,
+        })),
+      };
+
+    case 'adminLogs':
+      return null;
+  }
+}
+
+export async function syncRelationalTablesToSupabase(
+  state: DatabaseState,
+  keys: readonly StateCollectionKey[] = STATE_COLLECTION_KEYS,
+): Promise<{ok: boolean; tablesSynced: number; missing007: boolean; error?: string}> {
+  const client = getSupabaseAdminClient();
+  if (!client) {
+    return {ok: false, tablesSynced: 0, missing007: false, error: 'Supabase credentials are not configured.'};
+  }
+
+  let tablesSynced = 0;
+
+  for (const key of keys) {
+    if (key === 'adminLogs') {
+      if (state.adminLogs.length > 0) {
+        const auditRes = await seedAuditLogsToSupabase(client, state.adminLogs);
+        if (auditRes.ok) tablesSynced++;
+      }
+      continue;
+    }
+
+    const mapped = buildRelationalRowsForKey(state, key);
+    if (!mapped) continue;
+
+    const res = await reconcileTableRows(client, mapped.table, mapped.rows, {
+      deleteStale: mapped.deleteStale,
+      stalePrefix: mapped.stalePrefix,
+    });
+
+    if (!res.ok) {
+      if (res.missingTable) {
+        relationalTablesActive = false;
+        if (!warnedMissing007) {
+          warnedMissing007 = true;
+          console.warn(
+            `Supabase relational table "${mapped.table}" was not found. Run supabase/migrations/007_relational_sync_tables.sql in Supabase SQL Editor to store every entity in dedicated tables.`,
+          );
+        }
+        return {ok: false, tablesSynced, missing007: true, error: res.error};
+      }
+      console.warn(`Supabase relational sync warning (${mapped.table}):`, res.error);
+      return {ok: false, tablesSynced, missing007: false, error: res.error};
+    }
+
+    tablesSynced++;
+  }
+
+  relationalTablesActive = true;
+  return {ok: true, tablesSynced, missing007: false};
+}
+
 export async function hydrateFromSupabase(
   defaults: DatabaseState,
 ): Promise<{connected: boolean; state: DatabaseState | null}> {
@@ -101,10 +685,9 @@ export async function hydrateFromSupabase(
       .select('collection_key, payload');
 
     if (error) {
-      const code = (error as {code?: string}).code || '';
-      if (code === '42P01' || code === 'PGRST205') {
+      if (isMissingTableError(error)) {
         console.warn(
-          'Supabase credentials detected, but table sms_state_collections was not found. Run supabase/migrations/006_app_backend_store.sql in Supabase SQL Editor.',
+          'Supabase credentials detected, but table sms_state_collections was not found. Run supabase/migrations/006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor.',
         );
       } else {
         console.error('Supabase hydration failed; falling back to local store:', error.message);
@@ -127,6 +710,7 @@ export async function hydrateFromSupabase(
       if (defaults.adminLogs.length > 0) {
         await seedAuditLogsToSupabase(client, defaults.adminLogs);
       }
+      await syncRelationalTablesToSupabase(defaults, STATE_COLLECTION_KEYS);
 
       return {connected: true, state: defaults};
     }
@@ -221,6 +805,11 @@ export async function hydrateFromSupabase(
         .upsert(buildStateRows(merged, missingKeys), {onConflict: 'collection_key'});
     }
 
+    // Ensure relational tables (Migration 007) are probed/synced on first boot
+    if (!relationalTablesActive) {
+      await syncRelationalTablesToSupabase(merged, STATE_COLLECTION_KEYS);
+    }
+
     return {connected: true, state: merged};
   } catch (err) {
     console.error(
@@ -247,10 +836,85 @@ export async function persistStateToSupabase(
     console.error('Supabase persist failed:', error.message);
     return false;
   }
+
+  await syncRelationalTablesToSupabase(state, keys);
   return true;
 }
 
-async function seedAuditLogsToSupabase(client: SupabaseClient, logs: AdminLog[]): Promise<void> {
+export async function forceFullSyncToSupabase(state: DatabaseState): Promise<{
+  ok: boolean;
+  collectionsSynced: number;
+  relationalTablesSynced: number;
+  missing006?: boolean;
+  missing007?: boolean;
+  error?: string;
+}> {
+  const client = getSupabaseAdminClient();
+  if (!client) {
+    return {
+      ok: false,
+      collectionsSynced: 0,
+      relationalTablesSynced: 0,
+      error: 'SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not configured on the server.',
+    };
+  }
+
+  const rows = buildStateRows(state, STATE_COLLECTION_KEYS);
+  const {error} = await client
+    .from(STATE_TABLE)
+    .upsert(rows, {onConflict: 'collection_key'});
+
+  if (error) {
+    return {
+      ok: false,
+      collectionsSynced: 0,
+      relationalTablesSynced: 0,
+      missing006: isMissingTableError(error),
+      error: isMissingTableError(error)
+        ? 'Table sms_state_collections is missing. Run supabase/migrations/006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor.'
+        : error.message,
+    };
+  }
+
+  const relRes = await syncRelationalTablesToSupabase(state, STATE_COLLECTION_KEYS);
+  return {
+    ok: true,
+    collectionsSynced: rows.length,
+    relationalTablesSynced: relRes.tablesSynced,
+    missing007: relRes.missing007,
+    error: relRes.missing007
+      ? 'Collections saved to sms_state_collections, but 007 relational tables are not created yet.'
+      : relRes.error,
+  };
+}
+
+export function getStateRecordCounts(state: DatabaseState) {
+  return {
+    profiles: state.profiles.length,
+    shops: state.shops.length,
+    shopTypes: state.shopTypes.length,
+    plans: state.plans.length,
+    categories: state.categories.length,
+    products: state.products.length,
+    stockMovements: state.stockMovements.length,
+    customers: state.customers.length,
+    shippingMethods: state.shippingMethods.length,
+    deliveryZones: state.deliveryZones.length,
+    coupons: state.coupons.length,
+    banners: state.banners.length,
+    orders: state.orders.length,
+    subscriptions: state.subscriptions.length,
+    platformPayments: state.platformPayments.length,
+    notifications: state.notifications.length,
+    tickets: state.tickets.length,
+    adminLogs: state.adminLogs.length,
+  };
+}
+
+async function seedAuditLogsToSupabase(
+  client: SupabaseClient,
+  logs: AdminLog[],
+): Promise<{ok: boolean}> {
   const rows = logs.map((entry) => ({
     id: entry.id,
     actor_name: entry.actorName,
@@ -263,13 +927,20 @@ async function seedAuditLogsToSupabase(client: SupabaseClient, logs: AdminLog[])
     created_at: entry.createdAt,
   }));
 
-  const {error} = await client
-    .from(AUDIT_TABLE)
-    .upsert(rows, {onConflict: 'id', ignoreDuplicates: true});
+  for (let i = 0; i < rows.length; i += 100) {
+    const chunk = rows.slice(i, i + 100);
+    const {error} = await client
+      .from(AUDIT_TABLE)
+      .upsert(chunk, {onConflict: 'id', ignoreDuplicates: true});
 
-  if (error) {
-    console.warn('Could not mirror initial audit logs to sms_admin_audit_logs:', error.message);
+    if (error) {
+      if (!isMissingTableError(error)) {
+        console.warn('Could not mirror audit logs to sms_admin_audit_logs:', error.message);
+      }
+      return {ok: false};
+    }
   }
+  return {ok: true};
 }
 
 export async function appendAuditLogToSupabase(entry: AdminLog): Promise<void> {
@@ -291,7 +962,7 @@ export async function appendAuditLogToSupabase(entry: AdminLog): Promise<void> {
     {onConflict: 'id', ignoreDuplicates: true},
   );
 
-  if (error) {
+  if (error && !isMissingTableError(error)) {
     console.warn('Could not append immutable audit log to Supabase:', error.message);
   }
 }

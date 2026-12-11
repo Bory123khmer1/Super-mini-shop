@@ -48,7 +48,11 @@ import {
 } from './initialData.ts';
 import {
   appendAuditLogToSupabase,
+  forceFullSyncToSupabase,
+  getStateRecordCounts,
   hydrateFromSupabase,
+  isRelationalTablesActive,
+  isSupabaseConfigured,
   persistStateToSupabase,
   type StateCollectionKey,
 } from './supabaseStore.ts';
@@ -318,7 +322,8 @@ export async function initDatabase(): Promise<void> {
 
   activeHydrationPromise = (async () => {
     const defaults = createInitialState();
-    const result = await hydrateFromSupabase(defaults);
+    const seedState = !dbInitialized && fs.existsSync(DB_FILE) ? loadDatabase() : defaults;
+    const result = await hydrateFromSupabase(seedState);
     if (result.connected && result.state) {
       Object.assign(db, result.state);
       supabaseBackendActive = true;
@@ -342,6 +347,29 @@ export async function initDatabase(): Promise<void> {
   });
 
   return activeHydrationPromise;
+}
+
+export function getStorageDiagnostics() {
+  return {
+    storage: supabaseBackendActive ? ('supabase' as const) : ('local' as const),
+    supabaseConfigured: isSupabaseConfigured(),
+    relationalTablesActive: isRelationalTablesActive(),
+    lastSupabaseSyncAt: lastSupabaseSyncAt ? new Date(lastSupabaseSyncAt).toISOString() : null,
+    counts: getStateRecordCounts(db),
+  };
+}
+
+export async function syncAllDataToSupabase() {
+  await persistChain;
+  const result = await forceFullSyncToSupabase(db);
+  if (result.ok) {
+    supabaseBackendActive = true;
+    lastSupabaseSyncAt = Date.now();
+  }
+  return {
+    ...result,
+    ...getStorageDiagnostics(),
+  };
 }
 
 /**

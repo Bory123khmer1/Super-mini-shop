@@ -69,6 +69,19 @@ interface PublicTrackSummary {
   exchangeRate: number;
 }
 
+export interface StorageDiagnostics {
+  storage: 'supabase' | 'local';
+  supabaseConfigured: boolean;
+  relationalTablesActive: boolean;
+  lastSupabaseSyncAt: string | null;
+  counts: Record<string, number>;
+  collectionsSynced?: number;
+  relationalTablesSynced?: number;
+  missing006?: boolean;
+  missing007?: boolean;
+  error?: string;
+}
+
 async function waitForBackendHealth(maxWaitMs = 2500): Promise<boolean> {
   const deadline = Date.now() + maxWaitMs;
   while (Date.now() < deadline) {
@@ -356,6 +369,9 @@ interface AppContextValue {
   ) => Promise<void>;
   resolveTicketAdmin: (ticketId: string, reply: string) => Promise<void>;
   saveSystemSettingsAdmin: (patch: Partial<SystemSettings>) => Promise<{ok: boolean; error?: string}>;
+  storageStatus: StorageDiagnostics | null;
+  refreshStorageStatus: () => Promise<StorageDiagnostics | null>;
+  syncAllDataToSupabase: () => Promise<{ok: boolean; error?: string; diagnostics?: StorageDiagnostics}>;
   recordAdminAudit: (entry: {
     action: string;
     targetType: string;
@@ -435,6 +451,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   const [adminSessionExpiresAt, setAdminSessionExpiresAt] = useState<string | null>(null);
   const [adminBootstrapStatus, setAdminBootstrapStatus] = useState<AdminBootstrapStatus | null>(null);
   const [adminActorName, setAdminActorName] = useState<string>('Super Admin');
+  const [storageStatus, setStorageStatus] = useState<StorageDiagnostics | null>(null);
 
   const processedIdempotencyKeysRef = useRef<Set<string>>(new Set());
 
@@ -742,6 +759,17 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         setTickets(data.tickets || []);
         setAdminLogs(data.adminLogs || []);
         if (data.systemSettings) setSystemSettings(data.systemSettings);
+        const usedToken = token ?? adminBearerTokenRef.current;
+        fetch('/api/admin/storage/status', {
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: buildAuthHeaders(usedToken),
+        })
+          .then((r) => (r.ok ? (r.json() as Promise<StorageDiagnostics & {ok?: boolean}>) : null))
+          .then((diag) => {
+            if (diag) setStorageStatus(diag);
+          })
+          .catch(() => {});
         return true;
       } catch {
         return false;
@@ -2046,6 +2074,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     setTickets([]);
     setPlatformPayments([]);
     setSubscriptions([]);
+    setStorageStatus(null);
     await Promise.all([refreshAdminBootstrapStatus(), refreshPublicBootstrap()]);
     if (returnToHub) {
       if (window.location.hash === '#/admin') {
@@ -2253,6 +2282,65 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     return {ok: true};
   };
 
+  const refreshStorageStatus = useCallback(async (): Promise<StorageDiagnostics | null> => {
+    if (!adminAuthenticatedRef.current) return null;
+    try {
+      const res = await fetch('/api/admin/storage/status', {
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(adminBearerTokenRef.current),
+      });
+      if (!res.ok) return null;
+      const diag = (await res.json()) as StorageDiagnostics;
+      setStorageStatus(diag);
+      return diag;
+    } catch {
+      return null;
+    }
+  }, [buildAuthHeaders]);
+
+  const syncAllDataToSupabase: AppContextValue['syncAllDataToSupabase'] = async () => {
+    if (!adminAuthenticatedRef.current) {
+      return {ok: false, error: 'Super Admin verification required.'};
+    }
+    const token = adminBearerTokenRef.current;
+    try {
+      const res = await fetch('/api/admin/storage/sync-supabase', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(token, true),
+      });
+      const data = (await res.json().catch(() => ({}))) as StorageDiagnostics & {
+        ok?: boolean;
+        auditEntry?: AdminLog;
+      };
+      if (data.storage) {
+        setStorageStatus(data);
+      }
+      if (!res.ok || !data.ok) {
+        const errMsg = data.error || 'Could not sync all data to Supabase.';
+        pushToast('error', errMsg);
+        return {ok: false, error: errMsg, diagnostics: data.storage ? data : undefined};
+      }
+      if (data.auditEntry) mergeAdminAuditLogs([data.auditEntry]);
+      if (data.missing007) {
+        pushToast(
+          'info',
+          `Synced ${data.collectionsSynced || 21} collections to Supabase, but 007 relational tables are not created yet.`,
+        );
+      } else {
+        pushToast(
+          'success',
+          `Synced ${data.collectionsSynced || 21} collections and ${data.relationalTablesSynced || 19} relational tables to Supabase.`,
+        );
+      }
+      return {ok: true, diagnostics: data};
+    } catch {
+      pushToast('error', 'Network error syncing data to Supabase.');
+      return {ok: false, error: 'Network error syncing data to Supabase.'};
+    }
+  };
+
   return (
     <AppContext.Provider
       value={{
@@ -2354,6 +2442,9 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         manageSubscriptionAdmin,
         resolveTicketAdmin,
         saveSystemSettingsAdmin,
+        storageStatus,
+        refreshStorageStatus,
+        syncAllDataToSupabase,
         recordAdminAudit,
         toasts,
         pushToast,
