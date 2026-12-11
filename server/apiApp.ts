@@ -1,7 +1,26 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import express from 'express';
 import type {NextFunction, Request, Response} from 'express';
+
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {
+  // Ignore on runtimes that do not support setDefaultResultOrder
+}
+
+function cleanServerEnv(raw: string | undefined): string {
+  const trimmed = (raw || '').trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
 import type {
   AdminLog,
   Banner,
@@ -402,13 +421,31 @@ interface TelegramInlineKeyboardMarkup {
   inline_keyboard: Array<Array<{text: string; url?: string}>>;
 }
 
+async function fetchTelegramApi(url: string, init: RequestInit): Promise<globalThis.Response> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(4500),
+      });
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    }
+  }
+  throw lastErr;
+}
+
 async function sendTelegramBotAlertDetailed(params: {
   chatId: string;
   text: string;
   photoDataUrl?: string;
-  replyMarkup?: TelegramInlineKeyboardMarkup;
+  replyMarkup?: TelegramInlineKeyboardMarkup | {inline_keyboard: Array<Array<{text: string; web_app?: {url: string}; url?: string}>>};
 }): Promise<{ok: boolean; error?: string}> {
-  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
   const chatId = params.chatId.trim();
   if (!botToken) {
     return {ok: false, error: 'TELEGRAM_BOT_TOKEN is not configured.'};
@@ -432,11 +469,13 @@ async function sendTelegramBotAlertDetailed(params: {
         form.append('reply_markup', JSON.stringify(params.replyMarkup));
       }
 
-      const photoRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendPhoto`, {
-        method: 'POST',
-        body: form,
-        signal: AbortSignal.timeout(4500),
-      });
+      const photoRes = await fetchTelegramApi(
+        `https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendPhoto`,
+        {
+          method: 'POST',
+          body: form,
+        },
+      );
       if (photoRes.ok) {
         return {ok: true};
       }
@@ -451,19 +490,28 @@ async function sendTelegramBotAlertDetailed(params: {
       payload.reply_markup = params.replyMarkup;
     }
 
-    const msgRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(4500),
-    });
+    const msgRes = await fetchTelegramApi(
+      `https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`,
+      {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload),
+      },
+    );
     if (!msgRes.ok) {
       const bodyText = await msgRes.text().catch(() => '');
       return {ok: false, error: `Telegram API HTTP ${msgRes.status}${bodyText ? `: ${bodyText.slice(0, 120)}` : ''}`};
     }
     return {ok: true};
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Unknown error';
+    const rawMsg = err instanceof Error ? err.message : 'Unknown error';
+    const causeCode =
+      err && typeof err === 'object' && 'cause' in err && err.cause && typeof err.cause === 'object'
+        ? String((err.cause as {code?: unknown}).code || '')
+        : '';
+    const msg = /fetch failed/i.test(rawMsg)
+      ? `Cannot reach api.telegram.org${causeCode ? ` (${causeCode})` : ''}. Check network/DNS or server outbound HTTPS.`
+      : rawMsg;
     console.warn('Telegram Bot notification failed:', msg);
     return {ok: false, error: msg};
   }
@@ -553,7 +601,7 @@ async function prepareOwnerOrderTelegramClaim(params: {
   eventKey: string;
   eventType: string;
 }): Promise<{chatId: string} | null> {
-  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
   if (!botToken || params.shop.autoSendTelegramOrderSummary === false) {
     return null;
   }
@@ -635,6 +683,7 @@ export function createApiApp(): express.Express {
   const ALLOW_WRITE_WITHOUT_SUPABASE = new Set([
     '/public/coupons/validate',
     '/public/orders/track',
+    '/telegram/webhook',
     '/owner/auth/login',
     '/owner/auth/logout',
     '/admin/bootstrap/claim',
@@ -1354,7 +1403,7 @@ export function createApiApp(): express.Express {
   // 2. SHOP OWNER AUTHENTICATION & ONE-TIME TELEGRAM AUTO-SETUP ENDPOINTS
   // =========================================================================
   app.post('/api/owner/auth/telegram-webapp', async (req, res) => {
-    const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+    const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
     if (!botToken) {
       res.status(503).json({
         error: 'Telegram Mini App signature verification requires TELEGRAM_BOT_TOKEN on server.',
@@ -2515,7 +2564,7 @@ export function createApiApp(): express.Express {
 
     const targetAdminChatId =
       (db.systemSettings.superAdminTelegramChatId || '').trim() ||
-      (process.env.SUPER_ADMIN_TELEGRAM_CHAT_ID || '').trim();
+      cleanServerEnv(process.env.SUPER_ADMIN_TELEGRAM_CHAT_ID);
 
     const telegramNotified = targetAdminChatId
       ? await sendTelegramBotAlert({
@@ -3244,6 +3293,43 @@ export function createApiApp(): express.Express {
     });
     await persistDb(['adminLogs']);
     res.json({...result, auditEntry});
+  });
+
+  app.post('/api/telegram/webhook', async (req, res) => {
+    const expectedSecret = cleanServerEnv(process.env.TELEGRAM_WEBHOOK_SECRET);
+    const headerSecret = String(req.headers['x-telegram-bot-api-secret-token'] || '').trim();
+    if (expectedSecret && (!headerSecret || !safeEqualStrings(headerSecret, expectedSecret))) {
+      res.status(401).json({error: 'Unauthorized webhook secret.'});
+      return;
+    }
+
+    const update = (req.body || {}) as {
+      message?: {text?: string; chat?: {id?: number | string}};
+    };
+    const messageText = typeof update?.message?.text === 'string' ? update.message.text.trim() : '';
+    const chatIdRaw = update?.message?.chat?.id !== undefined ? String(update.message.chat.id).trim() : '';
+
+    if (isValidTelegramChatId(chatIdRaw) && messageText.startsWith('/start')) {
+      const origin = resolvePublicAppOrigin(req);
+      const httpsOrigin = origin.startsWith('https://') ? origin : null;
+      const result = await sendTelegramBotAlertDetailed({
+        chatId: chatIdRaw,
+        text: httpsOrigin
+          ? '🛍️ សូមស្វាគមន៍មកកាន់ SUPER MINI SHOP!\nចុចប៊ូតុងខាងក្រោមដើម្បីបង្កើត ឬគ្រប់គ្រងហាងរបស់អ្នក៖'
+          : `🛍️ Welcome to SUPER MINI SHOP!\nOpen app: ${origin}`,
+        replyMarkup: httpsOrigin
+          ? {
+              inline_keyboard: [
+                [{text: '🚀 បើក SUPER MINI SHOP', web_app: {url: httpsOrigin}}],
+              ],
+            }
+          : undefined,
+      });
+      res.json({ok: result.ok, ...(result.error ? {error: result.error} : {})});
+      return;
+    }
+
+    res.json({ok: true});
   });
 
   app.all('/api/*', (_req, res) => {

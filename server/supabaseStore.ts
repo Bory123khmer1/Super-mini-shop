@@ -64,8 +64,29 @@ function isMissingTableError(error: unknown): boolean {
   return code === '42P01' || code === 'PGRST205';
 }
 
+function cleanEnvVal(raw: string | undefined): string {
+  const trimmed = (raw || '').trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function formatSupabaseConnectionError(error: {message?: string; details?: string}): string {
+  const msg = String(error?.message || 'Supabase connection failed.');
+  if (/fetch failed/i.test(msg)) {
+    const details = typeof error?.details === 'string' && error.details ? ` (${error.details.slice(0, 140)})` : '';
+    return `Unable to reach Supabase over HTTPS${details}. Verify SUPABASE_URL, network/DNS connectivity, and SSL certificates.`;
+  }
+  return msg;
+}
+
 function resolveValidatedSupabaseUrl(): string | null {
-  const raw = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const raw = cleanEnvVal(process.env.SUPABASE_URL) || cleanEnvVal(process.env.VITE_SUPABASE_URL);
   if (!raw) return null;
   try {
     const parsed = new URL(raw);
@@ -87,7 +108,7 @@ function resolveValidatedSupabaseUrl(): string | null {
 }
 
 export function isSupabaseConfigured(): boolean {
-  return Boolean(resolveValidatedSupabaseUrl() && (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim());
+  return Boolean(resolveValidatedSupabaseUrl() && cleanEnvVal(process.env.SUPABASE_SERVICE_ROLE_KEY));
 }
 
 export function isRelationalTablesActive(): boolean {
@@ -100,7 +121,7 @@ export function getSupabaseAdminClient(): SupabaseClient | null {
   }
 
   const supabaseUrl = resolveValidatedSupabaseUrl();
-  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const serviceRoleKey = cleanEnvVal(process.env.SUPABASE_SERVICE_ROLE_KEY);
 
   if (!supabaseUrl || !serviceRoleKey) {
     return null;
@@ -691,13 +712,13 @@ export async function hydrateFromSupabase(
       const missing006 = isMissingTableError(error);
       const msg = missing006
         ? 'Table sms_state_collections is missing. Run supabase/migrations/006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor.'
-        : error.message;
+        : formatSupabaseConnectionError(error);
       if (missing006) {
         console.warn(
           'Supabase credentials detected, but table sms_state_collections was not found (local storage is disabled). Run supabase/migrations/006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor.',
         );
       } else {
-        console.error('Supabase hydration failed (local storage is disabled):', error.message);
+        console.error('Supabase hydration failed (local storage is disabled):', msg);
       }
       return {connected: false, state: null, error: msg, missing006};
     }
@@ -819,7 +840,10 @@ export async function hydrateFromSupabase(
 
     return {connected: true, state: merged};
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Unknown error';
+    const rawMsg = err instanceof Error ? err.message : 'Unknown error';
+    const msg = /fetch failed/i.test(rawMsg)
+      ? formatSupabaseConnectionError({message: rawMsg})
+      : rawMsg;
     console.error('Unexpected error hydrating from Supabase (local storage is disabled):', msg);
     return {connected: false, state: null, error: msg};
   }
@@ -877,7 +901,7 @@ export async function forceFullSyncToSupabase(state: DatabaseState): Promise<{
       missing006: isMissingTableError(error),
       error: isMissingTableError(error)
         ? 'Table sms_state_collections is missing. Run supabase/migrations/006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor.'
-        : error.message,
+        : formatSupabaseConnectionError(error),
     };
   }
 

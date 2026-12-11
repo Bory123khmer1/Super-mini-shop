@@ -1,6 +1,7 @@
 // server/apiApp.ts
 import "dotenv/config";
 import crypto2 from "node:crypto";
+import dns from "node:dns";
 import express from "express";
 
 // server/store.ts
@@ -317,8 +318,23 @@ function isMissingTableError(error) {
   const code = String(error.code || "");
   return code === "42P01" || code === "PGRST205";
 }
+function cleanEnvVal(raw) {
+  const trimmed = (raw || "").trim();
+  if (trimmed.length >= 2 && (trimmed.startsWith('"') && trimmed.endsWith('"') || trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+function formatSupabaseConnectionError(error) {
+  const msg = String(error?.message || "Supabase connection failed.");
+  if (/fetch failed/i.test(msg)) {
+    const details = typeof error?.details === "string" && error.details ? ` (${error.details.slice(0, 140)})` : "";
+    return `Unable to reach Supabase over HTTPS${details}. Verify SUPABASE_URL, network/DNS connectivity, and SSL certificates.`;
+  }
+  return msg;
+}
 function resolveValidatedSupabaseUrl() {
-  const raw = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "").trim();
+  const raw = cleanEnvVal(process.env.SUPABASE_URL) || cleanEnvVal(process.env.VITE_SUPABASE_URL);
   if (!raw) return null;
   try {
     const parsed = new URL(raw);
@@ -336,7 +352,7 @@ function resolveValidatedSupabaseUrl() {
   }
 }
 function isSupabaseConfigured() {
-  return Boolean(resolveValidatedSupabaseUrl() && (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim());
+  return Boolean(resolveValidatedSupabaseUrl() && cleanEnvVal(process.env.SUPABASE_SERVICE_ROLE_KEY));
 }
 function isRelationalTablesActive() {
   return relationalTablesActive;
@@ -346,7 +362,7 @@ function getSupabaseAdminClient() {
     return adminClient;
   }
   const supabaseUrl = resolveValidatedSupabaseUrl();
-  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  const serviceRoleKey = cleanEnvVal(process.env.SUPABASE_SERVICE_ROLE_KEY);
   if (!supabaseUrl || !serviceRoleKey) {
     return null;
   }
@@ -873,13 +889,13 @@ async function hydrateFromSupabase(defaults) {
     const { data, error } = await client.from(STATE_TABLE).select("collection_key, payload");
     if (error) {
       const missing006 = isMissingTableError(error);
-      const msg = missing006 ? "Table sms_state_collections is missing. Run supabase/migrations/006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor." : error.message;
+      const msg = missing006 ? "Table sms_state_collections is missing. Run supabase/migrations/006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor." : formatSupabaseConnectionError(error);
       if (missing006) {
         console.warn(
           "Supabase credentials detected, but table sms_state_collections was not found (local storage is disabled). Run supabase/migrations/006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor."
         );
       } else {
-        console.error("Supabase hydration failed (local storage is disabled):", error.message);
+        console.error("Supabase hydration failed (local storage is disabled):", msg);
       }
       return { connected: false, state: null, error: msg, missing006 };
     }
@@ -939,7 +955,8 @@ async function hydrateFromSupabase(defaults) {
     }
     return { connected: true, state: merged };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : "Unknown error";
+    const rawMsg = err instanceof Error ? err.message : "Unknown error";
+    const msg = /fetch failed/i.test(rawMsg) ? formatSupabaseConnectionError({ message: rawMsg }) : rawMsg;
     console.error("Unexpected error hydrating from Supabase (local storage is disabled):", msg);
     return { connected: false, state: null, error: msg };
   }
@@ -974,7 +991,7 @@ async function forceFullSyncToSupabase(state) {
       collectionsSynced: 0,
       relationalTablesSynced: 0,
       missing006: isMissingTableError(error),
-      error: isMissingTableError(error) ? "Table sms_state_collections is missing. Run supabase/migrations/006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor." : error.message
+      error: isMissingTableError(error) ? "Table sms_state_collections is missing. Run supabase/migrations/006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor." : formatSupabaseConnectionError(error)
     };
   }
   const relRes = await syncRelationalTablesToSupabase(state, STATE_COLLECTION_KEYS);
@@ -1531,6 +1548,17 @@ function createAutoShopRecord(params) {
 }
 
 // server/apiApp.ts
+try {
+  dns.setDefaultResultOrder("ipv4first");
+} catch {
+}
+function cleanServerEnv(raw) {
+  const trimmed = (raw || "").trim();
+  if (trimmed.length >= 2 && (trimmed.startsWith('"') && trimmed.endsWith('"') || trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
 var IS_VERCEL = process.env.VERCEL === "1";
 var ADMIN_TOKEN_TTL_MS = 1e3 * 60 * 60 * 4;
 var OWNER_TOKEN_TTL_MS = 1e3 * 60 * 60 * 24;
@@ -1817,8 +1845,25 @@ function sanitizeTelegramTextLine(raw, maxLen = 140) {
   if (typeof raw !== "string") return "";
   return raw.replace(/[\r\n\t]+/g, " ").trim().slice(0, maxLen);
 }
+async function fetchTelegramApi(url, init) {
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(4500)
+      });
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    }
+  }
+  throw lastErr;
+}
 async function sendTelegramBotAlertDetailed(params) {
-  const botToken = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
+  const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
   const chatId = params.chatId.trim();
   if (!botToken) {
     return { ok: false, error: "TELEGRAM_BOT_TOKEN is not configured." };
@@ -1839,11 +1884,13 @@ async function sendTelegramBotAlertDetailed(params) {
       if (params.replyMarkup) {
         form.append("reply_markup", JSON.stringify(params.replyMarkup));
       }
-      const photoRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendPhoto`, {
-        method: "POST",
-        body: form,
-        signal: AbortSignal.timeout(4500)
-      });
+      const photoRes = await fetchTelegramApi(
+        `https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendPhoto`,
+        {
+          method: "POST",
+          body: form
+        }
+      );
       if (photoRes.ok) {
         return { ok: true };
       }
@@ -1856,19 +1903,23 @@ async function sendTelegramBotAlertDetailed(params) {
     if (params.replyMarkup) {
       payload.reply_markup = params.replyMarkup;
     }
-    const msgRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(4500)
-    });
+    const msgRes = await fetchTelegramApi(
+      `https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      }
+    );
     if (!msgRes.ok) {
       const bodyText = await msgRes.text().catch(() => "");
       return { ok: false, error: `Telegram API HTTP ${msgRes.status}${bodyText ? `: ${bodyText.slice(0, 120)}` : ""}` };
     }
     return { ok: true };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : "Unknown error";
+    const rawMsg = err instanceof Error ? err.message : "Unknown error";
+    const causeCode = err && typeof err === "object" && "cause" in err && err.cause && typeof err.cause === "object" ? String(err.cause.code || "") : "";
+    const msg = /fetch failed/i.test(rawMsg) ? `Cannot reach api.telegram.org${causeCode ? ` (${causeCode})` : ""}. Check network/DNS or server outbound HTTPS.` : rawMsg;
     console.warn("Telegram Bot notification failed:", msg);
     return { ok: false, error: msg };
   }
@@ -1925,7 +1976,7 @@ function buildOwnerOrderTelegramMessage(params) {
   return { text, replyMarkup };
 }
 async function prepareOwnerOrderTelegramClaim(params) {
-  const botToken = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
+  const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
   if (!botToken || params.shop.autoSendTelegramOrderSummary === false) {
     return null;
   }
@@ -1989,6 +2040,7 @@ function createApiApp() {
   const ALLOW_WRITE_WITHOUT_SUPABASE = /* @__PURE__ */ new Set([
     "/public/coupons/validate",
     "/public/orders/track",
+    "/telegram/webhook",
     "/owner/auth/login",
     "/owner/auth/logout",
     "/admin/bootstrap/claim",
@@ -2571,7 +2623,7 @@ function createApiApp() {
     res.json({ ok: true, order, ownerTelegramNotified });
   });
   app2.post("/api/owner/auth/telegram-webapp", async (req, res) => {
-    const botToken = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
+    const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
     if (!botToken) {
       res.status(503).json({
         error: "Telegram Mini App signature verification requires TELEGRAM_BOT_TOKEN on server."
@@ -3572,7 +3624,7 @@ function createApiApp() {
       `\u{1F449} \u1796\u17B7\u1793\u17B7\u178F\u17D2\u1799 \u1793\u17B7\u1784\u17A2\u1793\u17BB\u1798\u17D0\u178F / Review in Super Admin:`,
       adminConsoleUrl
     ].filter(Boolean).join("\n");
-    const targetAdminChatId = (db.systemSettings.superAdminTelegramChatId || "").trim() || (process.env.SUPER_ADMIN_TELEGRAM_CHAT_ID || "").trim();
+    const targetAdminChatId = (db.systemSettings.superAdminTelegramChatId || "").trim() || cleanServerEnv(process.env.SUPER_ADMIN_TELEGRAM_CHAT_ID);
     const telegramNotified = targetAdminChatId ? await sendTelegramBotAlert({
       chatId: targetAdminChatId,
       text: botMessage,
@@ -4200,6 +4252,34 @@ function createApiApp() {
     });
     await persistDb(["adminLogs"]);
     res.json({ ...result, auditEntry });
+  });
+  app2.post("/api/telegram/webhook", async (req, res) => {
+    const expectedSecret = cleanServerEnv(process.env.TELEGRAM_WEBHOOK_SECRET);
+    const headerSecret = String(req.headers["x-telegram-bot-api-secret-token"] || "").trim();
+    if (expectedSecret && (!headerSecret || !safeEqualStrings(headerSecret, expectedSecret))) {
+      res.status(401).json({ error: "Unauthorized webhook secret." });
+      return;
+    }
+    const update = req.body || {};
+    const messageText = typeof update?.message?.text === "string" ? update.message.text.trim() : "";
+    const chatIdRaw = update?.message?.chat?.id !== void 0 ? String(update.message.chat.id).trim() : "";
+    if (isValidTelegramChatId(chatIdRaw) && messageText.startsWith("/start")) {
+      const origin = resolvePublicAppOrigin(req);
+      const httpsOrigin = origin.startsWith("https://") ? origin : null;
+      const result = await sendTelegramBotAlertDetailed({
+        chatId: chatIdRaw,
+        text: httpsOrigin ? "\u{1F6CD}\uFE0F \u179F\u17BC\u1798\u179F\u17D2\u179C\u17B6\u1782\u1798\u1793\u17CD\u1798\u1780\u1780\u17B6\u1793\u17CB SUPER MINI SHOP!\n\u1785\u17BB\u1785\u1794\u17CA\u17BC\u178F\u17BB\u1784\u1781\u17B6\u1784\u1780\u17D2\u179A\u17C4\u1798\u178A\u17BE\u1798\u17D2\u1794\u17B8\u1794\u1784\u17D2\u1780\u17BE\u178F \u17AC\u1782\u17D2\u179A\u1794\u17CB\u1782\u17D2\u179A\u1784\u17A0\u17B6\u1784\u179A\u1794\u179F\u17CB\u17A2\u17D2\u1793\u1780\u17D6" : `\u{1F6CD}\uFE0F Welcome to SUPER MINI SHOP!
+Open app: ${origin}`,
+        replyMarkup: httpsOrigin ? {
+          inline_keyboard: [
+            [{ text: "\u{1F680} \u1794\u17BE\u1780 SUPER MINI SHOP", web_app: { url: httpsOrigin } }]
+          ]
+        } : void 0
+      });
+      res.json({ ok: result.ok, ...result.error ? { error: result.error } : {} });
+      return;
+    }
+    res.json({ ok: true });
   });
   app2.all("/api/*", (_req, res) => {
     res.status(404).json({ error: "API route not found." });
