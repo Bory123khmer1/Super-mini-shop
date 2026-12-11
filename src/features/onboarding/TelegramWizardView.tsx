@@ -147,6 +147,8 @@ export const TelegramWizardView: React.FC = () => {
     shopTypes,
     bootstrapLoading,
     backendUnavailable,
+    backendErrorStatus,
+    backendErrorHint,
     refreshPublicBootstrap,
     currentProfile,
     currentOwnerShop,
@@ -345,15 +347,19 @@ export const TelegramWizardView: React.FC = () => {
               )}
             </div>
 
-            {/* Backend API unavailable diagnostic (e.g. static Shared URL without Node server) */}
+            {/* Backend API unavailable diagnostic */}
             {backendUnavailable && (
               <div className="rounded-2xl bg-amber-50 border border-amber-200 p-4 text-xs text-amber-900 space-y-2">
                 <div className="font-bold flex items-center gap-1.5">
                   <ShieldAlert className="h-4 w-4 text-amber-700 shrink-0" />
-                  Backend API Server Not Active on This URL (404 / 405)
+                  Backend API Server Not Active on This URL ({backendErrorStatus ? `HTTP ${backendErrorStatus}` : '404 / 405'})
                 </div>
                 <p>
-                  តំណភ្ជាប់នេះកំពុងបើកជា Static Preview ដោយគ្មាន Express Server (<code className="font-mono">/api/*</code> មិនទាន់ដំណើរការ)។ ដើម្បីប្រើប្រាស់ 100% នៅក្នុង Telegram Bot / Mini App សូម Publish កម្មវិធីទៅ Cloud Run ឬបើកតាម Server URL ដែលដំណើរការ Node backend។
+                  {backendErrorHint || (
+                    <>
+                      តំណភ្ជាប់នេះកំពុងបើកជា Static Preview ដោយគ្មាន Backend API (<code className="font-mono">/api/*</code> មិនទាន់ដំណើរការ)។ សូមបើកតាម Vercel URL, AI Studio Dev Preview ឬ Cloud Run ដើម្បីឱ្យ Telegram Mini App ដំណើរការ 100%។
+                    </>
+                  )}
                 </p>
                 <button
                   type="button"

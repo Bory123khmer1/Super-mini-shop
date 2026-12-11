@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   AdminLog,
@@ -98,7 +99,10 @@ export const VALID_ORDER_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   Refunded: [],
 };
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const IS_VERCEL = process.env.VERCEL === '1';
+const DATA_DIR = IS_VERCEL
+  ? path.join(os.tmpdir(), 'super-mini-shop-data')
+  : path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 
 const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(png|jpeg|jpg|webp);base64,[a-z0-9+/=\s]+$/i;
@@ -279,25 +283,20 @@ function loadDatabase(): DatabaseState {
 export const db: DatabaseState = createInitialState();
 
 let supabaseBackendActive = false;
+let dbInitialized = false;
+let lastSupabaseSyncAt = 0;
+let activeHydrationPromise: Promise<void> | null = null;
 let persistChain: Promise<void> = Promise.resolve();
 
 export function isSupabaseBackendActive(): boolean {
   return supabaseBackendActive;
 }
 
-export async function initDatabase(): Promise<void> {
-  const defaults = createInitialState();
-  const result = await hydrateFromSupabase(defaults);
-  if (result.connected && result.state) {
-    Object.assign(db, result.state);
-    supabaseBackendActive = true;
-    console.log('SUPER MINI SHOP connected to Supabase PostgreSQL backend.');
-  } else {
-    Object.assign(db, loadDatabase());
-    supabaseBackendActive = false;
-  }
+export function isDatabaseInitialized(): boolean {
+  return dbInitialized;
+}
 
-  // Ensure platform QR & trial defaults exist on upgraded records
+function applyUpgradeDefaults(defaults: DatabaseState): void {
   if (!db.systemSettings.freeTrialDays) {
     db.systemSettings.freeTrialDays = 14;
   }
@@ -310,10 +309,60 @@ export async function initDatabase(): Promise<void> {
   if (!db.systemSettings.platformQrAccountName) {
     db.systemSettings.platformQrAccountName = defaults.systemSettings.platformQrAccountName;
   }
+}
 
-  if (enforceSubscriptionExpiries()) {
-    await persistDb(['subscriptions', 'shops', 'notifications', 'adminLogs']);
+export async function initDatabase(): Promise<void> {
+  if (activeHydrationPromise) {
+    return activeHydrationPromise;
   }
+
+  activeHydrationPromise = (async () => {
+    const defaults = createInitialState();
+    const result = await hydrateFromSupabase(defaults);
+    if (result.connected && result.state) {
+      Object.assign(db, result.state);
+      supabaseBackendActive = true;
+      lastSupabaseSyncAt = Date.now();
+      if (!dbInitialized) {
+        console.log('SUPER MINI SHOP connected to Supabase PostgreSQL backend.');
+      }
+    } else if (!dbInitialized) {
+      Object.assign(db, loadDatabase());
+      supabaseBackendActive = false;
+    }
+
+    applyUpgradeDefaults(defaults);
+    dbInitialized = true;
+
+    if (enforceSubscriptionExpiries()) {
+      await persistDb(['subscriptions', 'shops', 'notifications', 'adminLogs']);
+    }
+  })().finally(() => {
+    activeHydrationPromise = null;
+  });
+
+  return activeHydrationPromise;
+}
+
+/**
+ * Ensures serverless instances (e.g. Vercel Functions) always hold fresh state
+ * from Supabase PostgreSQL before reading or mutating records.
+ */
+export async function syncDatabaseFromSupabaseIfNeeded(force = false): Promise<void> {
+  if (!dbInitialized) {
+    await initDatabase();
+    return;
+  }
+  if (!supabaseBackendActive) {
+    return;
+  }
+  const staleMs = force ? 0 : 1500;
+  if (!force && Date.now() - lastSupabaseSyncAt < staleMs) {
+    return;
+  }
+  // Wait for any pending local write to finish before refreshing from Supabase
+  await persistChain;
+  await initDatabase();
 }
 
 export function sanitizePublicSystemSettings(settings: SystemSettings): SystemSettings {
@@ -400,7 +449,10 @@ export function persistDb(changedKeys?: readonly StateCollectionKey[]): Promise<
   persistChain = persistChain.then(async () => {
     if (supabaseBackendActive) {
       const ok = await persistStateToSupabase(db, changedKeys);
-      if (ok) return;
+      if (ok) {
+        lastSupabaseSyncAt = Date.now();
+        return;
+      }
       console.warn('Supabase persist failed; retaining in-memory state.');
       return;
     }
@@ -431,7 +483,9 @@ export function appendAdminAudit(entry: Omit<AdminLog, 'id' | 'source' | 'create
     db.adminLogs.length = 2000;
   }
   if (supabaseBackendActive) {
-    void appendAuditLogToSupabase(log);
+    persistChain = persistChain.then(async () => {
+      await appendAuditLogToSupabase(log);
+    });
   }
   void persistDb(['adminLogs']);
   return log;

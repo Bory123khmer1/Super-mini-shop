@@ -179,6 +179,8 @@ interface AppContextValue {
   // Bootstrap & Public Data
   bootstrapLoading: boolean;
   backendUnavailable: boolean;
+  backendErrorStatus: number | null;
+  backendErrorHint: string | null;
   refreshPublicBootstrap: () => Promise<void>;
   systemSettings: SystemSettings;
 
@@ -379,6 +381,8 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
 
   const [bootstrapLoading, setBootstrapLoading] = useState(true);
   const [backendUnavailable, setBackendUnavailable] = useState(false);
+  const [backendErrorStatus, setBackendErrorStatus] = useState<number | null>(null);
+  const [backendErrorHint, setBackendErrorHint] = useState<string | null>(null);
   const [systemSettings, setSystemSettings] = useState<SystemSettings>(DEFAULT_SYSTEM_SETTINGS);
 
   const [shopTypes, setShopTypes] = useState<ShopTypeConfig[]>([]);
@@ -500,13 +504,29 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       }
 
       if (!data) {
-        if (lastStatus === 404 || lastStatus === 405 || lastWasNonJson) {
+        if (lastStatus === 404 || lastStatus === 405 || lastStatus >= 500 || lastStatus === 401 || lastStatus === 403 || lastWasNonJson) {
           setBackendUnavailable(true);
+          setBackendErrorStatus(lastStatus || null);
+          if (lastStatus === 401 || lastStatus === 403) {
+            setBackendErrorHint(
+              'Vercel Deployment Protection កំពុងបិទសិទ្ធិចូលប្រើ /api/*។ សូមចូល Vercel Project Settings → Deployment Protection ហើយបិទ Vercel Authentication ដើម្បីឱ្យ Telegram Mini App និងអតិថិជនអាចប្រើប្រាស់បាន។',
+            );
+          } else if (lastStatus >= 500) {
+            setBackendErrorHint(
+              `Serverless API មានបញ្ហា (HTTP ${lastStatus})។ សូមពិនិត្យ Vercel Function Logs និង Environment Variables (SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY) រួច Redeploy។`,
+            );
+          } else {
+            setBackendErrorHint(
+              `តំណភ្ជាប់នេះកំពុងបើកជា Static Preview ដោយគ្មាន Backend API (HTTP ${lastStatus || 'HTML'})។ សូមបើកតាម Vercel URL (ដែលបាន Redeploy ជាមួយ api/index.js), AI Studio Dev Preview ឬ Cloud Run ដើម្បីឱ្យ Telegram Mini App និង /api/* ដំណើរការ 100%។`,
+            );
+          }
         }
         throw new Error(`Bootstrap failed (${lastStatus || 'network'})`);
       }
 
       setBackendUnavailable(false);
+      setBackendErrorStatus(null);
+      setBackendErrorHint(null);
       setShopTypes(data.shopTypes || []);
       setPlans(data.plans || []);
       setShops(data.shops || []);
@@ -2156,6 +2176,8 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         fetchSharedOrderByToken,
         bootstrapLoading,
         backendUnavailable,
+        backendErrorStatus,
+        backendErrorHint,
         refreshPublicBootstrap,
         systemSettings,
         currentProfile,

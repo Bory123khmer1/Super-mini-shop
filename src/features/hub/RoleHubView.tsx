@@ -12,6 +12,8 @@ export const RoleHubView: React.FC = () => {
     products,
     bootstrapLoading,
     backendUnavailable,
+    backendErrorStatus,
+    backendErrorHint,
     refreshPublicBootstrap,
     setWorkspace,
     setActiveStoreSlug,
@@ -121,9 +123,15 @@ export const RoleHubView: React.FC = () => {
             <div className="flex items-start gap-2.5 max-w-3xl">
               <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
               <div>
-                <p className="font-bold">Backend API Server Not Running on This URL (404 / 405)</p>
+                <p className="font-bold">
+                  Backend API Server Not Running on This URL ({backendErrorStatus ? `HTTP ${backendErrorStatus}` : '404 / 405'})
+                </p>
                 <p className="mt-0.5">
-                  តំណភ្ជាប់ Shared Preview នេះបើកតែ Static Frontend ប៉ុណ្ណោះ (គ្មាន Node/Express server)។ សូមបើកតាម Dev Preview ឬ Publish កម្មវិធីទៅ Cloud Run ដើម្បីឱ្យ Telegram Mini App និង <code className="font-mono">/api/*</code> ដំណើរការ 100%។
+                  {backendErrorHint || (
+                    <>
+                      តំណភ្ជាប់នេះបើកតែ Static Frontend ប៉ុណ្ណោះ (គ្មាន Backend API)។ សូមបើកតាម Vercel URL, AI Studio Dev Preview ឬ Cloud Run ដើម្បីឱ្យ Telegram Mini App និង <code className="font-mono">/api/*</code> ដំណើរការ 100%។
+                    </>
+                  )}
                 </p>
               </div>
             </div>
