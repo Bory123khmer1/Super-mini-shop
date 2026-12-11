@@ -2586,9 +2586,13 @@ export const SuperAdminView: React.FC = () => {
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
                   <div className="rounded-lg border border-[#e3e7f8] bg-[#f8f9fd] p-3.5">
-                    <div className="text-[#7880a0]">{bi('ទីតាំងរក្សាទុកបច្ចុប្បន្ន', 'Active Backend Storage')}</div>
+                    <div className="text-[#7880a0]">{bi('ប្រព័ន្ធផ្ទុកទិន្នន័យ (Supabase Only)', 'Database Storage Engine')}</div>
                     <div className="mt-1 font-bold text-[#1e2547]">
-                      {storageStatus?.storage === 'supabase' ? 'Supabase PostgreSQL' : 'Local JSON (data/db.json)'}
+                      {storageStatus?.supabaseConnected
+                        ? bi('Supabase PostgreSQL · បានភ្ជាប់', 'Supabase PostgreSQL · Connected')
+                        : storageStatus?.supabaseConfigured
+                          ? bi('Supabase PostgreSQL · រង់ចាំ Table', 'Supabase PostgreSQL · Setup Pending')
+                          : bi('Supabase PostgreSQL · មិនទាន់កំណត់ Env', 'Supabase PostgreSQL · Awaiting Env')}
                     </div>
                   </div>
                   <div className="rounded-lg border border-[#e3e7f8] bg-[#f8f9fd] p-3.5">
@@ -2604,7 +2608,7 @@ export const SuperAdminView: React.FC = () => {
                     <div className="mt-1 font-bold text-[#1e2547]">
                       {storageStatus?.relationalTablesActive
                         ? bi('សកម្ម (19 sms_* tables)', 'Active (19 sms_* tables)')
-                        : storageStatus?.storage === 'supabase'
+                        : storageStatus?.supabaseConnected
                           ? bi('រង់ចាំ Run SQL 007', 'Pending 007 SQL')
                           : bi('មិនទាន់ភ្ជាប់', 'Standby')}
                     </div>
@@ -2617,9 +2621,9 @@ export const SuperAdminView: React.FC = () => {
                   </div>
                 </div>
 
-                {storageStatus?.error && (
+                {(storageStatus?.error || storageStatus?.lastError) && (
                   <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
-                    {storageStatus.error}
+                    {storageStatus.error || storageStatus.lastError}
                   </div>
                 )}
 

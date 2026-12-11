@@ -5,9 +5,6 @@ import express from "express";
 
 // server/store.ts
 import crypto from "node:crypto";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 
 // server/initialData.ts
 function buildKhqrSvgDataUrl(bankLabel, accountName, merchantTag) {
@@ -290,7 +287,36 @@ var STATE_COLLECTION_KEYS = [
 ];
 var STATE_TABLE = "sms_state_collections";
 var AUDIT_TABLE = "sms_admin_audit_logs";
+var RELATIONAL_TABLE_MAP = {
+  systemSettings: "sms_system_settings",
+  adminBootstrap: "sms_auth_credentials",
+  ownerCredentials: "sms_auth_credentials",
+  shopTypes: "sms_shop_types",
+  plans: "sms_plans",
+  profiles: "sms_profiles",
+  shops: "sms_shops",
+  categories: "sms_categories",
+  products: "sms_products",
+  stockMovements: "sms_stock_movements",
+  customers: "sms_customers",
+  shippingMethods: "sms_shipping_methods",
+  deliveryZones: "sms_delivery_zones",
+  coupons: "sms_coupons",
+  banners: "sms_banners",
+  orders: "sms_orders",
+  subscriptions: "sms_subscriptions",
+  platformPayments: "sms_platform_payments",
+  notifications: "sms_notifications",
+  tickets: "sms_support_tickets"
+};
 var adminClient;
+var relationalTablesActive = false;
+var warnedMissing007 = false;
+function isMissingTableError(error) {
+  if (!error || typeof error !== "object") return false;
+  const code = String(error.code || "");
+  return code === "42P01" || code === "PGRST205";
+}
 function resolveValidatedSupabaseUrl() {
   const raw = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "").trim();
   if (!raw) return null;
@@ -309,14 +335,19 @@ function resolveValidatedSupabaseUrl() {
     return null;
   }
 }
+function isSupabaseConfigured() {
+  return Boolean(resolveValidatedSupabaseUrl() && (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim());
+}
+function isRelationalTablesActive() {
+  return relationalTablesActive;
+}
 function getSupabaseAdminClient() {
-  if (adminClient !== void 0) {
+  if (adminClient) {
     return adminClient;
   }
   const supabaseUrl = resolveValidatedSupabaseUrl();
   const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
   if (!supabaseUrl || !serviceRoleKey) {
-    adminClient = null;
     return null;
   }
   adminClient = createClient(supabaseUrl, serviceRoleKey, {
@@ -336,23 +367,521 @@ function buildStateRows(state, keys) {
     updated_at: now
   }));
 }
+async function upsertRowsChunked(client, table, rows, onConflict = "id") {
+  const chunkSize = 100;
+  for (let i = 0; i < rows.length; i += chunkSize) {
+    const chunk = rows.slice(i, i + chunkSize);
+    const { error } = await client.from(table).upsert(chunk, { onConflict });
+    if (error) {
+      if (isMissingTableError(error)) {
+        return { ok: false, missingTable: true, error: error.message };
+      }
+      return { ok: false, error: error.message };
+    }
+  }
+  return { ok: true };
+}
+async function reconcileTableRows(client, table, rows, options = {}) {
+  if (rows.length > 0) {
+    const up = await upsertRowsChunked(client, table, rows);
+    if (!up.ok) return up;
+  }
+  if (options.deleteStale !== false) {
+    const { data: existing, error: selErr } = await client.from(table).select("id");
+    if (selErr) {
+      if (isMissingTableError(selErr)) {
+        return { ok: false, missingTable: true, error: selErr.message };
+      }
+      return { ok: false, error: selErr.message };
+    }
+    const keepIds = new Set(rows.map((r) => String(r.id)));
+    const staleIds = (existing || []).map((r) => String(r.id || "")).filter((id) => {
+      if (!id || keepIds.has(id)) return false;
+      if (options.stalePrefix && !id.startsWith(options.stalePrefix)) return false;
+      return true;
+    });
+    if (staleIds.length > 0) {
+      for (let i = 0; i < staleIds.length; i += 100) {
+        const slice = staleIds.slice(i, i + 100);
+        const { error: delErr } = await client.from(table).delete().in("id", slice);
+        if (delErr) {
+          return { ok: false, error: delErr.message };
+        }
+      }
+    }
+  }
+  return { ok: true };
+}
+function buildRelationalRowsForKey(state, key) {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  switch (key) {
+    case "systemSettings":
+      return {
+        table: RELATIONAL_TABLE_MAP.systemSettings,
+        deleteStale: false,
+        rows: [
+          {
+            id: "global",
+            bot_username: state.systemSettings.botUsername || "@SuperMiniShopBot",
+            default_exchange_rate: state.systemSettings.defaultExchangeRate || 4100,
+            rate_limit_per_min: state.systemSettings.rateLimitPerMin || 20,
+            free_trial_days: state.systemSettings.freeTrialDays || 14,
+            platform_qr_bank_name: state.systemSettings.platformQrBankName || null,
+            platform_qr_account_name: state.systemSettings.platformQrAccountName || null,
+            platform_qr_account_number: state.systemSettings.platformQrAccountNumber || null,
+            platform_qr_image_url: state.systemSettings.platformQrImageUrl || null,
+            super_admin_telegram_chat_id: state.systemSettings.superAdminTelegramChatId || null,
+            super_admin_telegram_handle: state.systemSettings.superAdminTelegramHandle || null,
+            raw_payload: state.systemSettings,
+            updated_at: now
+          }
+        ]
+      };
+    case "adminBootstrap": {
+      const rows = [];
+      if (state.adminBootstrap) {
+        rows.push({
+          id: "admin_bootstrap:global",
+          kind: "admin_bootstrap",
+          salt_hex: state.adminBootstrap.saltHex,
+          hash_hex: state.adminBootstrap.hashHex,
+          claimed_by: state.adminBootstrap.claimedBy,
+          claimed_at: state.adminBootstrap.claimedAt,
+          updated_at: state.adminBootstrap.updatedAt || now
+        });
+      }
+      return {
+        table: RELATIONAL_TABLE_MAP.adminBootstrap,
+        deleteStale: true,
+        stalePrefix: "admin_bootstrap:",
+        rows
+      };
+    }
+    case "ownerCredentials": {
+      const rows = Object.entries(state.ownerCredentials || {}).map(([profileId, cred]) => ({
+        id: `owner:${profileId}`,
+        kind: "owner_password",
+        salt_hex: cred.saltHex,
+        hash_hex: cred.hashHex,
+        claimed_by: profileId,
+        claimed_at: cred.updatedAt || now,
+        updated_at: cred.updatedAt || now
+      }));
+      return {
+        table: RELATIONAL_TABLE_MAP.ownerCredentials,
+        deleteStale: true,
+        stalePrefix: "owner:",
+        rows
+      };
+    }
+    case "shopTypes":
+      return {
+        table: RELATIONAL_TABLE_MAP.shopTypes,
+        deleteStale: true,
+        rows: state.shopTypes.map((st) => ({
+          id: st.id,
+          slug: st.slug,
+          name_km: st.name.km,
+          name_en: st.name.en,
+          description_km: st.description.km || "",
+          description_en: st.description.en || "",
+          attribute_schema: st.attributeSchema || [],
+          regulatory_note: st.regulatoryNote || null,
+          active: st.active !== false,
+          updated_at: now
+        }))
+      };
+    case "plans":
+      return {
+        table: RELATIONAL_TABLE_MAP.plans,
+        deleteStale: true,
+        rows: state.plans.map((pl) => ({
+          id: pl.id,
+          code: pl.code,
+          name_km: pl.name.km,
+          name_en: pl.name.en,
+          price_monthly: pl.priceMonthly,
+          product_limit: pl.productLimit,
+          offline_sync_enabled: pl.offlineSyncEnabled,
+          custom_banners_limit: pl.customBannersLimit,
+          description_km: pl.description.km || "",
+          description_en: pl.description.en || "",
+          active: pl.active !== false,
+          updated_at: now
+        }))
+      };
+    case "profiles":
+      return {
+        table: RELATIONAL_TABLE_MAP.profiles,
+        deleteStale: true,
+        rows: state.profiles.map((p) => ({
+          id: p.id,
+          telegram_user_id: p.telegramUserId,
+          username: p.username,
+          first_name: p.firstName,
+          last_name: p.lastName || null,
+          phone: p.phone || null,
+          role: p.role,
+          created_at: p.createdAt || now,
+          updated_at: now
+        }))
+      };
+    case "shops":
+      return {
+        table: RELATIONAL_TABLE_MAP.shops,
+        deleteStale: true,
+        rows: state.shops.map((s) => ({
+          id: s.id,
+          owner_id: s.ownerId,
+          shop_type_slug: s.shopTypeSlug,
+          slug: s.slug,
+          name_km: s.name.km,
+          name_en: s.name.en,
+          description_km: s.description.km || "",
+          description_en: s.description.en || "",
+          logo_text: s.logoText || "SM",
+          logo_url: s.logoUrl || null,
+          banner_url: s.bannerUrl || null,
+          default_language: s.defaultLanguage || "km",
+          currency: s.currency || "USD",
+          exchange_rate: s.exchangeRate || 4100,
+          status: s.status || "active",
+          disabled_reason: s.disabledReason || null,
+          phone: s.phone || "",
+          telegram_handle: s.telegramHandle || "",
+          address: s.address || "",
+          payment_qr_account_name: s.paymentQrAccountName || "",
+          payment_qr_bank_name: s.paymentQrBankName || "",
+          payment_qr_payload: s.paymentQrPayload || "",
+          payment_qr_image_url: s.paymentQrImageUrl || null,
+          admin_order_link: s.adminOrderLink || null,
+          auto_send_telegram_order_summary: s.autoSendTelegramOrderSummary !== false,
+          cod_enabled: s.codEnabled !== false,
+          admin_link_enabled: s.adminLinkEnabled !== false,
+          qr_enabled: s.qrEnabled !== false,
+          subscription_id: s.subscriptionId || "",
+          created_at: s.createdAt || now,
+          updated_at: now
+        }))
+      };
+    case "categories":
+      return {
+        table: RELATIONAL_TABLE_MAP.categories,
+        deleteStale: true,
+        rows: state.categories.map((c) => ({
+          id: c.id,
+          shop_id: c.shopId,
+          name_km: c.name.km,
+          name_en: c.name.en,
+          sort_order: c.sortOrder || 0,
+          active: c.active !== false,
+          updated_at: now
+        }))
+      };
+    case "products":
+      return {
+        table: RELATIONAL_TABLE_MAP.products,
+        deleteStale: true,
+        rows: state.products.map((p) => ({
+          id: p.id,
+          shop_id: p.shopId,
+          category_id: p.categoryId || "",
+          name_km: p.name.km,
+          name_en: p.name.en,
+          description_km: p.description.km || "",
+          description_en: p.description.en || "",
+          sku: p.sku || "",
+          main_image: p.mainImage || "",
+          additional_images: p.additionalImages || [],
+          regular_price: p.regularPrice,
+          sale_price: p.salePrice ?? null,
+          stock: p.stock || 0,
+          low_stock_threshold: p.lowStockThreshold ?? 5,
+          status: p.status || "active",
+          featured: Boolean(p.featured),
+          attributes: p.attributes || {},
+          variants: p.variants || [],
+          version: p.version || 1,
+          is_offline_draft: Boolean(p.isOfflineDraft),
+          deleted_at: p.deletedAt || null,
+          created_at: p.createdAt || now,
+          updated_at: p.updatedAt || now
+        }))
+      };
+    case "stockMovements":
+      return {
+        table: RELATIONAL_TABLE_MAP.stockMovements,
+        deleteStale: true,
+        rows: state.stockMovements.map((m) => ({
+          id: m.id,
+          shop_id: m.shopId,
+          product_id: m.productId,
+          product_name: m.productName || "",
+          variant_id: m.variantId || null,
+          variant_name: m.variantName || null,
+          movement_type: m.movementType,
+          quantity: m.quantity,
+          reference: m.reference || "",
+          created_by: m.createdBy || "",
+          created_at: m.createdAt || now
+        }))
+      };
+    case "customers":
+      return {
+        table: RELATIONAL_TABLE_MAP.customers,
+        deleteStale: true,
+        rows: state.customers.map((c) => ({
+          id: c.id,
+          shop_id: c.shopId,
+          name: c.name,
+          phone: c.phone,
+          province: c.province || "",
+          district: c.district || "",
+          address: c.address || "",
+          orders_count: c.ordersCount || 0,
+          total_spent: c.totalSpent || 0,
+          last_order_at: c.lastOrderAt || now
+        }))
+      };
+    case "shippingMethods":
+      return {
+        table: RELATIONAL_TABLE_MAP.shippingMethods,
+        deleteStale: true,
+        rows: state.shippingMethods.map((m) => ({
+          id: m.id,
+          shop_id: m.shopId,
+          type: m.type,
+          name_km: m.name.km,
+          name_en: m.name.en,
+          base_fee: m.baseFee || 0,
+          notes: m.notes || "",
+          active: m.active !== false
+        }))
+      };
+    case "deliveryZones":
+      return {
+        table: RELATIONAL_TABLE_MAP.deliveryZones,
+        deleteStale: true,
+        rows: state.deliveryZones.map((z) => ({
+          id: z.id,
+          shop_id: z.shopId,
+          province: z.province,
+          district: z.district,
+          fee: z.fee || 0,
+          estimated_time: z.estimatedTime || "",
+          active: z.active !== false
+        }))
+      };
+    case "coupons":
+      return {
+        table: RELATIONAL_TABLE_MAP.coupons,
+        deleteStale: true,
+        rows: state.coupons.map((c) => ({
+          id: c.id,
+          shop_id: c.shopId,
+          code: c.code,
+          discount_type: c.discountType,
+          discount_value: c.discountValue,
+          min_order_amount: c.minOrderAmount || 0,
+          max_uses: c.maxUses || 100,
+          used_count: c.usedCount || 0,
+          expires_at: c.expiresAt || now,
+          active: c.active !== false
+        }))
+      };
+    case "banners":
+      return {
+        table: RELATIONAL_TABLE_MAP.banners,
+        deleteStale: true,
+        rows: state.banners.map((b) => ({
+          id: b.id,
+          shop_id: b.shopId,
+          title_km: b.title.km,
+          title_en: b.title.en,
+          subtitle_km: b.subtitle.km || "",
+          subtitle_en: b.subtitle.en || "",
+          image_url: b.imageUrl || "",
+          cta_label_km: b.ctaLabel.km || "",
+          cta_label_en: b.ctaLabel.en || "",
+          active: b.active !== false,
+          sort_order: b.sortOrder || 0
+        }))
+      };
+    case "orders":
+      return {
+        table: RELATIONAL_TABLE_MAP.orders,
+        deleteStale: true,
+        rows: state.orders.map((o) => ({
+          id: o.id,
+          shop_id: o.shopId,
+          order_number: o.orderNumber,
+          tracking_token: o.trackingToken,
+          customer_name: o.customerName,
+          customer_phone: o.customerPhone,
+          customer_telegram: o.customerTelegram || null,
+          delivery_address: o.deliveryAddress || "",
+          province: o.province || "",
+          district: o.district || "",
+          notes: o.notes || null,
+          shipping_method_id: o.shippingMethodId || "",
+          shipping_method_name: o.shippingMethodName || "",
+          coupon_code: o.couponCode || null,
+          subtotal: o.subtotal,
+          shipping_fee: o.shippingFee || 0,
+          discount_amount: o.discountAmount || 0,
+          total: o.total,
+          status: o.status,
+          payment_method: o.paymentMethod,
+          payment_status: o.paymentStatus,
+          receipt_image_data: o.receiptImageData || null,
+          receipt_uploaded_at: o.receiptUploadedAt || null,
+          telegram_dispatch_at: o.telegramDispatchAt || null,
+          verified_by: o.verifiedBy || null,
+          verified_at: o.verifiedAt || null,
+          verification_note: o.verificationNote || null,
+          idempotency_key: o.idempotencyKey || "",
+          items: o.items || [],
+          history: o.history || [],
+          created_at: o.createdAt || now,
+          updated_at: o.updatedAt || now
+        }))
+      };
+    case "subscriptions":
+      return {
+        table: RELATIONAL_TABLE_MAP.subscriptions,
+        deleteStale: true,
+        rows: state.subscriptions.map((sub) => ({
+          id: sub.id,
+          shop_id: sub.shopId,
+          plan_id: sub.planId,
+          status: sub.status,
+          is_trial: Boolean(sub.isTrial),
+          starts_at: sub.startsAt || now,
+          ends_at: sub.endsAt || now
+        }))
+      };
+    case "platformPayments":
+      return {
+        table: RELATIONAL_TABLE_MAP.platformPayments,
+        deleteStale: true,
+        rows: state.platformPayments.map((pp) => ({
+          id: pp.id,
+          shop_id: pp.shopId,
+          shop_name: pp.shopName || "",
+          subscription_id: pp.subscriptionId || "",
+          plan_id: pp.planId || null,
+          plan_name: pp.planName || "",
+          amount: pp.amount,
+          status: pp.status,
+          receipt_preview: pp.receiptPreview || null,
+          submitted_at: pp.submittedAt || now,
+          reviewed_by: pp.reviewedBy || null,
+          reviewed_at: pp.reviewedAt || null,
+          note: pp.note || null,
+          telegram_notified: Boolean(pp.telegramNotified)
+        }))
+      };
+    case "notifications":
+      return {
+        table: RELATIONAL_TABLE_MAP.notifications,
+        deleteStale: true,
+        rows: state.notifications.map((n) => ({
+          id: n.id,
+          shop_id: n.shopId || null,
+          channel: n.channel || "in_app",
+          type: n.type,
+          title_km: n.title.km,
+          title_en: n.title.en,
+          message_km: n.message.km,
+          message_en: n.message.en,
+          read: Boolean(n.read),
+          event_key: n.eventKey || "",
+          order_id: n.orderId || null,
+          action_url: n.actionUrl || null,
+          action_payload: n.actionPayload || null,
+          created_at: n.createdAt || now
+        }))
+      };
+    case "tickets":
+      return {
+        table: RELATIONAL_TABLE_MAP.tickets,
+        deleteStale: true,
+        rows: state.tickets.map((t) => ({
+          id: t.id,
+          shop_id: t.shopId,
+          shop_name: t.shopName || "",
+          subject: t.subject,
+          message: t.message,
+          status: t.status || "open",
+          reply: t.reply || null,
+          created_at: t.createdAt || now
+        }))
+      };
+    case "adminLogs":
+      return null;
+  }
+}
+async function syncRelationalTablesToSupabase(state, keys = STATE_COLLECTION_KEYS) {
+  const client = getSupabaseAdminClient();
+  if (!client) {
+    return { ok: false, tablesSynced: 0, missing007: false, error: "Supabase credentials are not configured." };
+  }
+  let tablesSynced = 0;
+  for (const key of keys) {
+    if (key === "adminLogs") {
+      if (state.adminLogs.length > 0) {
+        const auditRes = await seedAuditLogsToSupabase(client, state.adminLogs);
+        if (auditRes.ok) tablesSynced++;
+      }
+      continue;
+    }
+    const mapped = buildRelationalRowsForKey(state, key);
+    if (!mapped) continue;
+    const res = await reconcileTableRows(client, mapped.table, mapped.rows, {
+      deleteStale: mapped.deleteStale,
+      stalePrefix: mapped.stalePrefix
+    });
+    if (!res.ok) {
+      if (res.missingTable) {
+        relationalTablesActive = false;
+        if (!warnedMissing007) {
+          warnedMissing007 = true;
+          console.warn(
+            `Supabase relational table "${mapped.table}" was not found. Run supabase/migrations/007_relational_sync_tables.sql in Supabase SQL Editor to store every entity in dedicated tables.`
+          );
+        }
+        return { ok: false, tablesSynced, missing007: true, error: res.error };
+      }
+      console.warn(`Supabase relational sync warning (${mapped.table}):`, res.error);
+      return { ok: false, tablesSynced, missing007: false, error: res.error };
+    }
+    tablesSynced++;
+  }
+  relationalTablesActive = true;
+  return { ok: true, tablesSynced, missing007: false };
+}
 async function hydrateFromSupabase(defaults) {
   const client = getSupabaseAdminClient();
   if (!client) {
-    return { connected: false, state: null };
+    return {
+      connected: false,
+      state: null,
+      error: "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not configured on the server."
+    };
   }
   try {
     const { data, error } = await client.from(STATE_TABLE).select("collection_key, payload");
     if (error) {
-      const code = error.code || "";
-      if (code === "42P01" || code === "PGRST205") {
+      const missing006 = isMissingTableError(error);
+      const msg = missing006 ? "Table sms_state_collections is missing. Run supabase/migrations/006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor." : error.message;
+      if (missing006) {
         console.warn(
-          "Supabase credentials detected, but table sms_state_collections was not found. Run supabase/migrations/006_app_backend_store.sql in Supabase SQL Editor."
+          "Supabase credentials detected, but table sms_state_collections was not found (local storage is disabled). Run supabase/migrations/006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor."
         );
       } else {
-        console.error("Supabase hydration failed; falling back to local store:", error.message);
+        console.error("Supabase hydration failed (local storage is disabled):", error.message);
       }
-      return { connected: false, state: null };
+      return { connected: false, state: null, error: msg, missing006 };
     }
     const rows = Array.isArray(data) ? data : [];
     if (rows.length === 0) {
@@ -360,11 +889,12 @@ async function hydrateFromSupabase(defaults) {
       const { error: seedError } = await client.from(STATE_TABLE).upsert(seedRows, { onConflict: "collection_key" });
       if (seedError) {
         console.error("Failed to seed initial collections into Supabase:", seedError.message);
-        return { connected: false, state: null };
+        return { connected: false, state: null, error: seedError.message };
       }
       if (defaults.adminLogs.length > 0) {
         await seedAuditLogsToSupabase(client, defaults.adminLogs);
       }
+      await syncRelationalTablesToSupabase(defaults, STATE_COLLECTION_KEYS);
       return { connected: true, state: defaults };
     }
     const byKey = /* @__PURE__ */ new Map();
@@ -404,13 +934,14 @@ async function hydrateFromSupabase(defaults) {
     if (missingKeys.length > 0) {
       await client.from(STATE_TABLE).upsert(buildStateRows(merged, missingKeys), { onConflict: "collection_key" });
     }
+    if (!relationalTablesActive) {
+      await syncRelationalTablesToSupabase(merged, STATE_COLLECTION_KEYS);
+    }
     return { connected: true, state: merged };
   } catch (err) {
-    console.error(
-      "Unexpected error hydrating from Supabase; falling back to local store:",
-      err instanceof Error ? err.message : "Unknown error"
-    );
-    return { connected: false, state: null };
+    const msg = err instanceof Error ? err.message : "Unknown error";
+    console.error("Unexpected error hydrating from Supabase (local storage is disabled):", msg);
+    return { connected: false, state: null, error: msg };
   }
 }
 async function persistStateToSupabase(state, keys = STATE_COLLECTION_KEYS) {
@@ -422,7 +953,60 @@ async function persistStateToSupabase(state, keys = STATE_COLLECTION_KEYS) {
     console.error("Supabase persist failed:", error.message);
     return false;
   }
+  await syncRelationalTablesToSupabase(state, keys);
   return true;
+}
+async function forceFullSyncToSupabase(state) {
+  const client = getSupabaseAdminClient();
+  if (!client) {
+    return {
+      ok: false,
+      collectionsSynced: 0,
+      relationalTablesSynced: 0,
+      error: "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not configured on the server."
+    };
+  }
+  const rows = buildStateRows(state, STATE_COLLECTION_KEYS);
+  const { error } = await client.from(STATE_TABLE).upsert(rows, { onConflict: "collection_key" });
+  if (error) {
+    return {
+      ok: false,
+      collectionsSynced: 0,
+      relationalTablesSynced: 0,
+      missing006: isMissingTableError(error),
+      error: isMissingTableError(error) ? "Table sms_state_collections is missing. Run supabase/migrations/006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor." : error.message
+    };
+  }
+  const relRes = await syncRelationalTablesToSupabase(state, STATE_COLLECTION_KEYS);
+  return {
+    ok: true,
+    collectionsSynced: rows.length,
+    relationalTablesSynced: relRes.tablesSynced,
+    missing007: relRes.missing007,
+    error: relRes.missing007 ? "Collections saved to sms_state_collections, but 007 relational tables are not created yet." : relRes.error
+  };
+}
+function getStateRecordCounts(state) {
+  return {
+    profiles: state.profiles.length,
+    shops: state.shops.length,
+    shopTypes: state.shopTypes.length,
+    plans: state.plans.length,
+    categories: state.categories.length,
+    products: state.products.length,
+    stockMovements: state.stockMovements.length,
+    customers: state.customers.length,
+    shippingMethods: state.shippingMethods.length,
+    deliveryZones: state.deliveryZones.length,
+    coupons: state.coupons.length,
+    banners: state.banners.length,
+    orders: state.orders.length,
+    subscriptions: state.subscriptions.length,
+    platformPayments: state.platformPayments.length,
+    notifications: state.notifications.length,
+    tickets: state.tickets.length,
+    adminLogs: state.adminLogs.length
+  };
 }
 async function seedAuditLogsToSupabase(client, logs) {
   const rows = logs.map((entry) => ({
@@ -436,10 +1020,17 @@ async function seedAuditLogsToSupabase(client, logs) {
     source: entry.source || "server",
     created_at: entry.createdAt
   }));
-  const { error } = await client.from(AUDIT_TABLE).upsert(rows, { onConflict: "id", ignoreDuplicates: true });
-  if (error) {
-    console.warn("Could not mirror initial audit logs to sms_admin_audit_logs:", error.message);
+  for (let i = 0; i < rows.length; i += 100) {
+    const chunk = rows.slice(i, i + 100);
+    const { error } = await client.from(AUDIT_TABLE).upsert(chunk, { onConflict: "id", ignoreDuplicates: true });
+    if (error) {
+      if (!isMissingTableError(error)) {
+        console.warn("Could not mirror audit logs to sms_admin_audit_logs:", error.message);
+      }
+      return { ok: false };
+    }
   }
+  return { ok: true };
 }
 async function appendAuditLogToSupabase(entry) {
   const client = getSupabaseAdminClient();
@@ -458,7 +1049,7 @@ async function appendAuditLogToSupabase(entry) {
     },
     { onConflict: "id", ignoreDuplicates: true }
   );
-  if (error) {
+  if (error && !isMissingTableError(error)) {
     console.warn("Could not append immutable audit log to Supabase:", error.message);
   }
 }
@@ -473,9 +1064,6 @@ var VALID_ORDER_TRANSITIONS = {
   Cancelled: [],
   Refunded: []
 };
-var IS_VERCEL = process.env.VERCEL === "1";
-var DATA_DIR = IS_VERCEL ? path.join(os.tmpdir(), "super-mini-shop-data") : path.resolve(process.cwd(), "data");
-var DB_FILE = path.join(DATA_DIR, "db.json");
 var SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(png|jpeg|jpg|webp);base64,[a-z0-9+/=\s]+$/i;
 var SAFE_SVG_DATA_IMAGE_RE = /^data:image\/svg\+xml(;utf8,|;base64,)/i;
 var SAFE_ASSET_PATH_RE = /^\/(src\/)?assets\/[a-z0-9/_\-.]+$/i;
@@ -585,36 +1173,12 @@ function createInitialState() {
     adminLogs: structuredClone(INITIAL_ADMIN_LOGS)
   };
 }
-function loadDatabase() {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    if (!fs.existsSync(DB_FILE)) {
-      const initial = createInitialState();
-      const tmp = `${DB_FILE}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(initial, null, 2), "utf8");
-      fs.renameSync(tmp, DB_FILE);
-      return initial;
-    }
-    const raw = fs.readFileSync(DB_FILE, "utf8");
-    const parsed = JSON.parse(raw);
-    const defaults = createInitialState();
-    return {
-      ...defaults,
-      ...parsed,
-      systemSettings: { ...defaults.systemSettings, ...parsed.systemSettings || {} },
-      ownerCredentials: parsed.ownerCredentials || {}
-    };
-  } catch (err) {
-    console.error("Failed to load persistent DB, initializing fresh state:", err);
-    return createInitialState();
-  }
-}
 var db = createInitialState();
 var supabaseBackendActive = false;
 var dbInitialized = false;
 var lastSupabaseSyncAt = 0;
+var lastSupabaseAttemptAt = 0;
+var lastSupabaseError = null;
 var activeHydrationPromise = null;
 var persistChain = Promise.resolve();
 function isSupabaseBackendActive() {
@@ -640,21 +1204,26 @@ async function initDatabase() {
   }
   activeHydrationPromise = (async () => {
     const defaults = createInitialState();
+    lastSupabaseAttemptAt = Date.now();
     const result = await hydrateFromSupabase(defaults);
     if (result.connected && result.state) {
       Object.assign(db, result.state);
       supabaseBackendActive = true;
+      lastSupabaseError = null;
       lastSupabaseSyncAt = Date.now();
       if (!dbInitialized) {
-        console.log("SUPER MINI SHOP connected to Supabase PostgreSQL backend.");
+        console.log("SUPER MINI SHOP connected to Supabase PostgreSQL backend (Supabase-only mode).");
       }
-    } else if (!dbInitialized) {
-      Object.assign(db, loadDatabase());
+    } else {
+      if (!dbInitialized) {
+        Object.assign(db, defaults);
+      }
       supabaseBackendActive = false;
+      lastSupabaseError = result.error || (isSupabaseConfigured() ? "Could not connect to Supabase PostgreSQL." : "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not configured on the server.");
     }
     applyUpgradeDefaults(defaults);
     dbInitialized = true;
-    if (enforceSubscriptionExpiries()) {
+    if (supabaseBackendActive && enforceSubscriptionExpiries()) {
       await persistDb(["subscriptions", "shops", "notifications", "adminLogs"]);
     }
   })().finally(() => {
@@ -662,12 +1231,41 @@ async function initDatabase() {
   });
   return activeHydrationPromise;
 }
+function getStorageDiagnostics() {
+  return {
+    storage: "supabase",
+    supabaseConfigured: isSupabaseConfigured(),
+    supabaseConnected: supabaseBackendActive,
+    relationalTablesActive: isRelationalTablesActive(),
+    lastSupabaseSyncAt: lastSupabaseSyncAt ? new Date(lastSupabaseSyncAt).toISOString() : null,
+    lastError: lastSupabaseError,
+    counts: getStateRecordCounts(db)
+  };
+}
+async function syncAllDataToSupabase() {
+  await persistChain;
+  const result = await forceFullSyncToSupabase(db);
+  if (result.ok) {
+    supabaseBackendActive = true;
+    lastSupabaseError = null;
+    lastSupabaseSyncAt = Date.now();
+  } else {
+    lastSupabaseError = result.error || "Could not sync data to Supabase.";
+  }
+  return {
+    ...result,
+    ...getStorageDiagnostics()
+  };
+}
 async function syncDatabaseFromSupabaseIfNeeded(force = false) {
   if (!dbInitialized) {
     await initDatabase();
     return;
   }
   if (!supabaseBackendActive) {
+    if (isSupabaseConfigured() && (force || Date.now() - lastSupabaseAttemptAt >= 5e3)) {
+      await initDatabase();
+    }
     return;
   }
   const staleMs = force ? 0 : 1500;
@@ -744,28 +1342,28 @@ function enforceSubscriptionExpiries() {
   return changed;
 }
 function persistDb(changedKeys) {
+  let succeeded = false;
   persistChain = persistChain.then(async () => {
-    if (supabaseBackendActive) {
-      const ok = await persistStateToSupabase(db, changedKeys);
-      if (ok) {
-        lastSupabaseSyncAt = Date.now();
-        return;
-      }
-      console.warn("Supabase persist failed; retaining in-memory state.");
+    if (!isSupabaseConfigured()) {
+      lastSupabaseError = "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not configured on the server.";
+      console.warn("Supabase persist skipped: server Supabase credentials are not configured.");
+      succeeded = false;
       return;
     }
-    try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-      }
-      const tmp = `${DB_FILE}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(db, null, 2), "utf8");
-      fs.renameSync(tmp, DB_FILE);
-    } catch (err) {
-      console.error("Failed to persist database:", err);
+    const keysToWrite = supabaseBackendActive ? changedKeys : void 0;
+    const ok = await persistStateToSupabase(db, keysToWrite);
+    if (ok) {
+      supabaseBackendActive = true;
+      lastSupabaseError = null;
+      lastSupabaseSyncAt = Date.now();
+      succeeded = true;
+      return;
     }
+    lastSupabaseError = "Failed to persist state to Supabase PostgreSQL.";
+    console.warn("Supabase persist failed (local storage is disabled).");
+    succeeded = false;
   });
-  return persistChain;
+  return persistChain.then(() => succeeded);
 }
 function appendAdminAudit(entry) {
   const log = {
@@ -894,9 +1492,13 @@ function createAutoShopRecord(params) {
 }
 
 // server/apiApp.ts
-var IS_VERCEL2 = process.env.VERCEL === "1";
+var IS_VERCEL = process.env.VERCEL === "1";
 var ADMIN_TOKEN_TTL_MS = 1e3 * 60 * 60 * 4;
 var OWNER_TOKEN_TTL_MS = 1e3 * 60 * 60 * 24;
+var ADMIN_COOKIE_MAX_AGE_SEC = 60 * 60 * 4;
+var OWNER_COOKIE_MAX_AGE_SEC = 60 * 60 * 24;
+var OWNER_SESSION_COOKIE = "sms_owner_session";
+var ADMIN_SESSION_COOKIE = "sms_admin_session";
 var AUTH_RATE_WINDOW_MS = 1e3 * 60 * 5;
 var MAX_AUTH_FAILURES = 5;
 function resolveSessionSigningKey() {
@@ -909,9 +1511,53 @@ function resolveSessionSigningKey() {
   return crypto2.randomBytes(32).toString("hex");
 }
 var SESSION_SIGNING_KEY = resolveSessionSigningKey();
-var revokedTokenIds = /* @__PURE__ */ new Set();
+var revokedTokenIds = /* @__PURE__ */ new Map();
 var failedAttemptTracker = /* @__PURE__ */ new Map();
 var trackingAttemptTracker = /* @__PURE__ */ new Map();
+function revokeTokenId(jti, expMs) {
+  if (!jti) return;
+  const now = Date.now();
+  for (const [key, exp] of revokedTokenIds.entries()) {
+    if (exp <= now) revokedTokenIds.delete(key);
+  }
+  revokedTokenIds.set(jti, expMs && expMs > now ? expMs : now + OWNER_TOKEN_TTL_MS);
+}
+function appendSetCookie(res, cookieLine) {
+  const existing = res.getHeader("Set-Cookie");
+  if (!existing) {
+    res.setHeader("Set-Cookie", cookieLine);
+  } else if (Array.isArray(existing)) {
+    res.setHeader("Set-Cookie", [...existing, cookieLine]);
+  } else {
+    res.setHeader("Set-Cookie", [String(existing), cookieLine]);
+  }
+}
+function setSessionCookie(res, name, token, maxAgeSec) {
+  const line = `${name}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`;
+  appendSetCookie(res, line);
+}
+function clearSessionCookie(res, name) {
+  const line = `${name}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None; Partitioned`;
+  appendSetCookie(res, line);
+}
+function parseRequestCookies(req) {
+  const raw = req.headers.cookie;
+  if (!raw || typeof raw !== "string") return {};
+  const cookies = {};
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      cookies[key] = decodeURIComponent(val);
+    } catch {
+      cookies[key] = val;
+    }
+  }
+  return cookies;
+}
 function getEnvBootstrapKey() {
   return (process.env.ADMIN_BOOTSTRAP_KEY || "").trim();
 }
@@ -978,14 +1624,63 @@ function extractBearer(req) {
   const match = auth.match(/^Bearer\s+(.+)$/i);
   return match ? match[1].trim() : null;
 }
+function extractAuthCandidate(req, role) {
+  const cookieName = role === "super_admin" ? ADMIN_SESSION_COOKIE : OWNER_SESSION_COOKIE;
+  const bearer = extractBearer(req);
+  if (bearer) {
+    return { token: bearer, viaCookie: false, cookieName };
+  }
+  const cookies = parseRequestCookies(req);
+  const cookieToken = cookies[cookieName];
+  if (cookieToken && cookieToken.trim()) {
+    return { token: cookieToken.trim(), viaCookie: true, cookieName };
+  }
+  return { token: null, viaCookie: false, cookieName };
+}
+function isTrustedCookieMutationRequest(req) {
+  const method = req.method.toUpperCase();
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
+    return true;
+  }
+  const rawHost = typeof req.headers["x-forwarded-host"] === "string" && req.headers["x-forwarded-host"].split(",")[0].trim() || req.headers.host || "";
+  const originHeader = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  if (originHeader) {
+    if (!rawHost) return false;
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      return originHost === rawHost.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+  const xRequestedWith = req.headers["x-requested-with"];
+  if (typeof xRequestedWith === "string" && xRequestedWith.trim().length > 0) {
+    return true;
+  }
+  const refererHeader = typeof req.headers.referer === "string" ? req.headers.referer.trim() : "";
+  if (refererHeader && rawHost) {
+    try {
+      const refHost = new URL(refererHeader).host.toLowerCase();
+      return refHost === rawHost.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
 function requireSuperAdminBearer(req, res, next) {
-  const token = extractBearer(req);
+  const { token, viaCookie, cookieName } = extractAuthCandidate(req, "super_admin");
   if (!token) {
     res.status(401).json({ error: "Super Admin verification required." });
     return;
   }
+  if (viaCookie && !isTrustedCookieMutationRequest(req)) {
+    res.status(403).json({ error: "Invalid request origin for cookie-authenticated mutation." });
+    return;
+  }
   const verified = verifySessionToken(token, "super_admin");
   if (!verified) {
+    if (viaCookie) clearSessionCookie(res, cookieName);
     res.status(403).json({ error: "Invalid or expired Super Admin session." });
     return;
   }
@@ -993,13 +1688,18 @@ function requireSuperAdminBearer(req, res, next) {
   next();
 }
 function requireShopOwnerBearer(req, res, next) {
-  const token = extractBearer(req);
+  const { token, viaCookie, cookieName } = extractAuthCandidate(req, "shop_owner");
   if (!token) {
     res.status(401).json({ error: "Shop Owner authentication required." });
     return;
   }
+  if (viaCookie && !isTrustedCookieMutationRequest(req)) {
+    res.status(403).json({ error: "Invalid request origin for cookie-authenticated mutation." });
+    return;
+  }
   const verified = verifySessionToken(token, "shop_owner");
   if (!verified || !verified.shopId) {
+    if (viaCookie) clearSessionCookie(res, cookieName);
     res.status(403).json({ error: "Invalid or expired Shop Owner session." });
     return;
   }
@@ -1100,7 +1800,7 @@ function createApiApp() {
   const app2 = express();
   app2.set("trust proxy", 1);
   app2.disable("x-powered-by");
-  const jsonParser = express.json({ limit: IS_VERCEL2 ? "4.5mb" : "6mb" });
+  const jsonParser = express.json({ limit: IS_VERCEL ? "4.5mb" : "6mb" });
   app2.use((req, res, next) => {
     if (req.body !== void 0 && req.body !== null && typeof req.body === "object" && !Buffer.isBuffer(req.body)) {
       next();
@@ -1114,21 +1814,70 @@ function createApiApp() {
     res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
     next();
   });
+  const ALLOW_WRITE_WITHOUT_SUPABASE = /* @__PURE__ */ new Set([
+    "/public/coupons/validate",
+    "/public/orders/track",
+    "/owner/auth/login",
+    "/owner/auth/logout",
+    "/admin/bootstrap/claim",
+    "/admin/auth/verify",
+    "/admin/auth/logout",
+    "/admin/storage/sync-supabase"
+  ]);
   app2.use("/api", async (req, res, next) => {
     res.setHeader("Cache-Control", "no-store, max-age=0");
     try {
       const isWrite = req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS";
-      await syncDatabaseFromSupabaseIfNeeded(IS_VERCEL2 && isWrite);
+      await syncDatabaseFromSupabaseIfNeeded(isWrite);
+      if (isWrite && !ALLOW_WRITE_WITHOUT_SUPABASE.has(req.path) && !isSupabaseBackendActive()) {
+        const diag = getStorageDiagnostics();
+        res.status(503).json({
+          error: diag.supabaseConfigured ? diag.lastError || "Supabase PostgreSQL tables are not ready. Run migrations 006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor." : "Supabase database is required (local storage is disabled). Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY on the server."
+        });
+        return;
+      }
       next();
     } catch (err) {
       next(err);
     }
   });
   app2.get("/api/health", (_req, res) => {
+    const diag = getStorageDiagnostics();
     res.json({
       ok: true,
-      storage: isSupabaseBackendActive() ? "supabase" : "local",
-      runtime: IS_VERCEL2 ? "vercel" : "node"
+      storage: "supabase",
+      supabaseConfigured: diag.supabaseConfigured,
+      supabaseConnected: diag.supabaseConnected,
+      relationalTablesActive: diag.relationalTablesActive,
+      runtime: IS_VERCEL ? "vercel" : "node"
+    });
+  });
+  app2.get("/api/auth/session", (req, res) => {
+    const ownerCand = extractAuthCandidate(req, "shop_owner");
+    const ownerSession = ownerCand.token ? verifySessionToken(ownerCand.token, "shop_owner") : null;
+    const ownerProfile = ownerSession ? db.profiles.find((p) => p.id === ownerSession.sub) : void 0;
+    const ownerShop = ownerSession && ownerProfile ? db.shops.find((s) => s.id === ownerSession.shopId && s.ownerId === ownerProfile.id) : void 0;
+    if (ownerCand.viaCookie && (!ownerSession || !ownerProfile || !ownerShop)) {
+      clearSessionCookie(res, OWNER_SESSION_COOKIE);
+    }
+    const adminCand = extractAuthCandidate(req, "super_admin");
+    const adminSession = adminCand.token ? verifySessionToken(adminCand.token, "super_admin") : null;
+    if (adminCand.viaCookie && !adminSession) {
+      clearSessionCookie(res, ADMIN_SESSION_COOKIE);
+    }
+    res.json({
+      ok: true,
+      owner: ownerSession && ownerProfile && ownerShop ? {
+        authenticated: true,
+        expiresAt: new Date(ownerSession.exp).toISOString(),
+        shopId: ownerShop.id,
+        shopSlug: ownerShop.slug
+      } : { authenticated: false },
+      admin: adminSession ? {
+        authenticated: true,
+        expiresAt: new Date(adminSession.exp).toISOString(),
+        actorName: adminSession.actorName
+      } : { authenticated: false }
     });
   });
   app2.get("/api/public/shops/:slug/status", async (req, res) => {
@@ -1678,6 +2427,7 @@ function createApiApp() {
       exp: expiresAt,
       jti: crypto2.randomUUID()
     });
+    setSessionCookie(res, OWNER_SESSION_COOKIE, token, OWNER_COOKIE_MAX_AGE_SEC);
     res.json({
       ok: true,
       token,
@@ -1756,6 +2506,7 @@ function createApiApp() {
       exp: expiresAt,
       jti: crypto2.randomUUID()
     });
+    setSessionCookie(res, OWNER_SESSION_COOKIE, token, OWNER_COOKIE_MAX_AGE_SEC);
     res.status(201).json({
       ok: true,
       token,
@@ -1902,6 +2653,7 @@ function createApiApp() {
       exp: expiresAt,
       jti: crypto2.randomUUID()
     });
+    setSessionCookie(res, OWNER_SESSION_COOKIE, token, OWNER_COOKIE_MAX_AGE_SEC);
     res.status(201).json({
       ok: true,
       token,
@@ -1952,6 +2704,7 @@ function createApiApp() {
       exp: expiresAt,
       jti: crypto2.randomUUID()
     });
+    setSessionCookie(res, OWNER_SESSION_COOKIE, token, OWNER_COOKIE_MAX_AGE_SEC);
     res.json({
       ok: true,
       token,
@@ -1989,11 +2742,17 @@ function createApiApp() {
     await persistDb();
     res.json({ ok: true });
   });
-  app2.post("/api/owner/auth/logout", requireShopOwnerBearer, (req, res) => {
-    const session = req.ownerSession;
-    if (session?.jti) {
-      revokedTokenIds.add(session.jti);
+  app2.post("/api/owner/auth/logout", (req, res) => {
+    const { token, viaCookie } = extractAuthCandidate(req, "shop_owner");
+    if (viaCookie && !isTrustedCookieMutationRequest(req)) {
+      res.status(403).json({ error: "Invalid request origin." });
+      return;
     }
+    const session = token ? verifySessionToken(token, "shop_owner") : null;
+    if (session?.jti) {
+      revokeTokenId(session.jti, session.exp);
+    }
+    clearSessionCookie(res, OWNER_SESSION_COOKIE);
     res.json({ ok: true });
   });
   app2.get("/api/owner/workspace", requireShopOwnerBearer, async (req, res) => {
@@ -2675,8 +3434,11 @@ function createApiApp() {
   });
   app2.get("/api/admin/bootstrap/status", (req, res) => {
     const envConfigured = Boolean(getEnvBootstrapKey());
-    const token = extractBearer(req);
+    const { token, viaCookie } = extractAuthCandidate(req, "super_admin");
     const session = token ? verifySessionToken(token, "super_admin") : null;
+    if (viaCookie && !session) {
+      clearSessionCookie(res, ADMIN_SESSION_COOKIE);
+    }
     res.json({
       mode: envConfigured ? "env_key" : db.adminBootstrap ? "claimed" : "unclaimed",
       requiresInitialClaim: !envConfigured && !db.adminBootstrap,
@@ -2738,6 +3500,7 @@ function createApiApp() {
       severity: "critical"
     });
     await persistDb();
+    setSessionCookie(res, ADMIN_SESSION_COOKIE, token, ADMIN_COOKIE_MAX_AGE_SEC);
     res.status(201).json({
       ok: true,
       token,
@@ -2804,6 +3567,7 @@ function createApiApp() {
       severity: "info"
     });
     await persistDb();
+    setSessionCookie(res, ADMIN_SESSION_COOKIE, token, ADMIN_COOKIE_MAX_AGE_SEC);
     res.json({
       ok: true,
       token,
@@ -2811,20 +3575,27 @@ function createApiApp() {
       auditEntry
     });
   });
-  app2.post("/api/admin/auth/logout", requireSuperAdminBearer, async (req, res) => {
-    const session = req.adminSession;
-    if (session?.jti) {
-      revokedTokenIds.add(session.jti);
+  app2.post("/api/admin/auth/logout", async (req, res) => {
+    const { token, viaCookie } = extractAuthCandidate(req, "super_admin");
+    if (viaCookie && !isTrustedCookieMutationRequest(req)) {
+      res.status(403).json({ error: "Invalid request origin." });
+      return;
     }
-    const auditEntry = appendAdminAudit({
-      actorName: session?.actorName || "Super Admin",
-      action: "ADMIN_SESSION_LOCKED",
-      targetType: "system_auth",
-      targetId: "super_admin_bootstrap",
-      details: "Super Admin console manually locked and Bearer token revoked",
-      severity: "info"
-    });
-    await persistDb();
+    const session = token ? verifySessionToken(token, "super_admin") : null;
+    let auditEntry;
+    if (session?.jti) {
+      revokeTokenId(session.jti, session.exp);
+      auditEntry = appendAdminAudit({
+        actorName: session.actorName || "Super Admin",
+        action: "ADMIN_SESSION_LOCKED",
+        targetType: "system_auth",
+        targetId: "super_admin_bootstrap",
+        details: "Super Admin console manually locked and session cookie cleared",
+        severity: "info"
+      });
+      await persistDb();
+    }
+    clearSessionCookie(res, ADMIN_SESSION_COOKIE);
     res.json({ ok: true, auditEntry });
   });
   app2.get("/api/admin/audit-logs", requireSuperAdminBearer, (_req, res) => {
@@ -3206,6 +3977,27 @@ function createApiApp() {
     });
     await persistDb();
     res.json({ ok: true, systemSettings: db.systemSettings, auditEntry });
+  });
+  app2.get("/api/admin/storage/status", requireSuperAdminBearer, (_req, res) => {
+    res.json({ ok: true, ...getStorageDiagnostics() });
+  });
+  app2.post("/api/admin/storage/sync-supabase", requireSuperAdminBearer, async (req, res) => {
+    const session = req.adminSession;
+    const result = await syncAllDataToSupabase();
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    const auditEntry = appendAdminAudit({
+      actorName: session.actorName,
+      action: "SUPABASE_FULL_SYNC",
+      targetType: "database",
+      targetId: "supabase",
+      details: `Synced ${result.collectionsSynced} collections and ${result.relationalTablesSynced} relational tables to Supabase`,
+      severity: "info"
+    });
+    await persistDb(["adminLogs"]);
+    res.json({ ...result, auditEntry });
   });
   app2.all("/api/*", (_req, res) => {
     res.status(404).json({ error: "API route not found." });

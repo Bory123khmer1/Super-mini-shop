@@ -95,7 +95,7 @@ export function isRelationalTablesActive(): boolean {
 }
 
 export function getSupabaseAdminClient(): SupabaseClient | null {
-  if (adminClient !== undefined) {
+  if (adminClient) {
     return adminClient;
   }
 
@@ -103,7 +103,6 @@ export function getSupabaseAdminClient(): SupabaseClient | null {
   const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
 
   if (!supabaseUrl || !serviceRoleKey) {
-    adminClient = null;
     return null;
   }
 
@@ -673,10 +672,14 @@ export async function syncRelationalTablesToSupabase(
 
 export async function hydrateFromSupabase(
   defaults: DatabaseState,
-): Promise<{connected: boolean; state: DatabaseState | null}> {
+): Promise<{connected: boolean; state: DatabaseState | null; error?: string; missing006?: boolean}> {
   const client = getSupabaseAdminClient();
   if (!client) {
-    return {connected: false, state: null};
+    return {
+      connected: false,
+      state: null,
+      error: 'SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not configured on the server.',
+    };
   }
 
   try {
@@ -685,14 +688,18 @@ export async function hydrateFromSupabase(
       .select('collection_key, payload');
 
     if (error) {
-      if (isMissingTableError(error)) {
+      const missing006 = isMissingTableError(error);
+      const msg = missing006
+        ? 'Table sms_state_collections is missing. Run supabase/migrations/006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor.'
+        : error.message;
+      if (missing006) {
         console.warn(
-          'Supabase credentials detected, but table sms_state_collections was not found. Run supabase/migrations/006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor.',
+          'Supabase credentials detected, but table sms_state_collections was not found (local storage is disabled). Run supabase/migrations/006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor.',
         );
       } else {
-        console.error('Supabase hydration failed; falling back to local store:', error.message);
+        console.error('Supabase hydration failed (local storage is disabled):', error.message);
       }
-      return {connected: false, state: null};
+      return {connected: false, state: null, error: msg, missing006};
     }
 
     const rows = Array.isArray(data) ? data : [];
@@ -704,7 +711,7 @@ export async function hydrateFromSupabase(
 
       if (seedError) {
         console.error('Failed to seed initial collections into Supabase:', seedError.message);
-        return {connected: false, state: null};
+        return {connected: false, state: null, error: seedError.message};
       }
 
       if (defaults.adminLogs.length > 0) {
@@ -812,11 +819,9 @@ export async function hydrateFromSupabase(
 
     return {connected: true, state: merged};
   } catch (err) {
-    console.error(
-      'Unexpected error hydrating from Supabase; falling back to local store:',
-      err instanceof Error ? err.message : 'Unknown error',
-    );
-    return {connected: false, state: null};
+    const msg = err instanceof Error ? err.message : 'Unknown error';
+    console.error('Unexpected error hydrating from Supabase (local storage is disabled):', msg);
+    return {connected: false, state: null, error: msg};
   }
 }
 

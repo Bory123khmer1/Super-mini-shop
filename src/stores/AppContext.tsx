@@ -70,10 +70,12 @@ interface PublicTrackSummary {
 }
 
 export interface StorageDiagnostics {
-  storage: 'supabase' | 'local';
+  storage: 'supabase';
   supabaseConfigured: boolean;
+  supabaseConnected: boolean;
   relationalTablesActive: boolean;
   lastSupabaseSyncAt: string | null;
+  lastError?: string | null;
   counts: Record<string, number>;
   collectionsSynced?: number;
   relationalTablesSynced?: number;

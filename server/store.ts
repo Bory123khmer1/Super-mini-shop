@@ -1,7 +1,4 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import type {
   AdminLog,
   Banner,
@@ -102,12 +99,6 @@ export const VALID_ORDER_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   Cancelled: [],
   Refunded: [],
 };
-
-const IS_VERCEL = process.env.VERCEL === '1';
-const DATA_DIR = IS_VERCEL
-  ? path.join(os.tmpdir(), 'super-mini-shop-data')
-  : path.resolve(process.cwd(), 'data');
-const DB_FILE = path.join(DATA_DIR, 'db.json');
 
 const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(png|jpeg|jpg|webp);base64,[a-z0-9+/=\s]+$/i;
 const SAFE_SVG_DATA_IMAGE_RE = /^data:image\/svg\+xml(;utf8,|;base64,)/i;
@@ -257,38 +248,13 @@ function createInitialState(): DatabaseState {
   };
 }
 
-function loadDatabase(): DatabaseState {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, {recursive: true});
-    }
-    if (!fs.existsSync(DB_FILE)) {
-      const initial = createInitialState();
-      const tmp = `${DB_FILE}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(initial, null, 2), 'utf8');
-      fs.renameSync(tmp, DB_FILE);
-      return initial;
-    }
-    const raw = fs.readFileSync(DB_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<DatabaseState>;
-    const defaults = createInitialState();
-    return {
-      ...defaults,
-      ...parsed,
-      systemSettings: {...defaults.systemSettings, ...(parsed.systemSettings || {})},
-      ownerCredentials: parsed.ownerCredentials || {},
-    };
-  } catch (err) {
-    console.error('Failed to load persistent DB, initializing fresh state:', err);
-    return createInitialState();
-  }
-}
-
 export const db: DatabaseState = createInitialState();
 
 let supabaseBackendActive = false;
 let dbInitialized = false;
 let lastSupabaseSyncAt = 0;
+let lastSupabaseAttemptAt = 0;
+let lastSupabaseError: string | null = null;
 let activeHydrationPromise: Promise<void> | null = null;
 let persistChain: Promise<void> = Promise.resolve();
 
@@ -322,24 +288,32 @@ export async function initDatabase(): Promise<void> {
 
   activeHydrationPromise = (async () => {
     const defaults = createInitialState();
-    const seedState = !dbInitialized && fs.existsSync(DB_FILE) ? loadDatabase() : defaults;
-    const result = await hydrateFromSupabase(seedState);
+    lastSupabaseAttemptAt = Date.now();
+    const result = await hydrateFromSupabase(defaults);
     if (result.connected && result.state) {
       Object.assign(db, result.state);
       supabaseBackendActive = true;
+      lastSupabaseError = null;
       lastSupabaseSyncAt = Date.now();
       if (!dbInitialized) {
-        console.log('SUPER MINI SHOP connected to Supabase PostgreSQL backend.');
+        console.log('SUPER MINI SHOP connected to Supabase PostgreSQL backend (Supabase-only mode).');
       }
-    } else if (!dbInitialized) {
-      Object.assign(db, loadDatabase());
+    } else {
+      if (!dbInitialized) {
+        Object.assign(db, defaults);
+      }
       supabaseBackendActive = false;
+      lastSupabaseError =
+        result.error ||
+        (isSupabaseConfigured()
+          ? 'Could not connect to Supabase PostgreSQL.'
+          : 'SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not configured on the server.');
     }
 
     applyUpgradeDefaults(defaults);
     dbInitialized = true;
 
-    if (enforceSubscriptionExpiries()) {
+    if (supabaseBackendActive && enforceSubscriptionExpiries()) {
       await persistDb(['subscriptions', 'shops', 'notifications', 'adminLogs']);
     }
   })().finally(() => {
@@ -351,10 +325,12 @@ export async function initDatabase(): Promise<void> {
 
 export function getStorageDiagnostics() {
   return {
-    storage: supabaseBackendActive ? ('supabase' as const) : ('local' as const),
+    storage: 'supabase' as const,
     supabaseConfigured: isSupabaseConfigured(),
+    supabaseConnected: supabaseBackendActive,
     relationalTablesActive: isRelationalTablesActive(),
     lastSupabaseSyncAt: lastSupabaseSyncAt ? new Date(lastSupabaseSyncAt).toISOString() : null,
+    lastError: lastSupabaseError,
     counts: getStateRecordCounts(db),
   };
 }
@@ -364,7 +340,10 @@ export async function syncAllDataToSupabase() {
   const result = await forceFullSyncToSupabase(db);
   if (result.ok) {
     supabaseBackendActive = true;
+    lastSupabaseError = null;
     lastSupabaseSyncAt = Date.now();
+  } else {
+    lastSupabaseError = result.error || 'Could not sync data to Supabase.';
   }
   return {
     ...result,
@@ -382,13 +361,16 @@ export async function syncDatabaseFromSupabaseIfNeeded(force = false): Promise<v
     return;
   }
   if (!supabaseBackendActive) {
+    if (isSupabaseConfigured() && (force || Date.now() - lastSupabaseAttemptAt >= 5000)) {
+      await initDatabase();
+    }
     return;
   }
   const staleMs = force ? 0 : 1500;
   if (!force && Date.now() - lastSupabaseSyncAt < staleMs) {
     return;
   }
-  // Wait for any pending local write to finish before refreshing from Supabase
+  // Wait for any pending write to finish before refreshing from Supabase
   await persistChain;
   await initDatabase();
 }
@@ -473,30 +455,31 @@ export function enforceSubscriptionExpiries(): boolean {
   return changed;
 }
 
-export function persistDb(changedKeys?: readonly StateCollectionKey[]): Promise<void> {
+export function persistDb(changedKeys?: readonly StateCollectionKey[]): Promise<boolean> {
+  let succeeded = false;
   persistChain = persistChain.then(async () => {
-    if (supabaseBackendActive) {
-      const ok = await persistStateToSupabase(db, changedKeys);
-      if (ok) {
-        lastSupabaseSyncAt = Date.now();
-        return;
-      }
-      console.warn('Supabase persist failed; retaining in-memory state.');
+    if (!isSupabaseConfigured()) {
+      lastSupabaseError = 'SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not configured on the server.';
+      console.warn('Supabase persist skipped: server Supabase credentials are not configured.');
+      succeeded = false;
       return;
     }
 
-    try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, {recursive: true});
-      }
-      const tmp = `${DB_FILE}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(db, null, 2), 'utf8');
-      fs.renameSync(tmp, DB_FILE);
-    } catch (err) {
-      console.error('Failed to persist database:', err);
+    const keysToWrite = supabaseBackendActive ? changedKeys : undefined;
+    const ok = await persistStateToSupabase(db, keysToWrite);
+    if (ok) {
+      supabaseBackendActive = true;
+      lastSupabaseError = null;
+      lastSupabaseSyncAt = Date.now();
+      succeeded = true;
+      return;
     }
+
+    lastSupabaseError = 'Failed to persist state to Supabase PostgreSQL.';
+    console.warn('Supabase persist failed (local storage is disabled).');
+    succeeded = false;
   });
-  return persistChain;
+  return persistChain.then(() => succeeded);
 }
 
 export function appendAdminAudit(entry: Omit<AdminLog, 'id' | 'source' | 'createdAt'>): AdminLog {

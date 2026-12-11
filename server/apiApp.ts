@@ -444,12 +444,35 @@ export function createApiApp(): express.Express {
     next();
   });
 
+  const ALLOW_WRITE_WITHOUT_SUPABASE = new Set([
+    '/public/coupons/validate',
+    '/public/orders/track',
+    '/owner/auth/login',
+    '/owner/auth/logout',
+    '/admin/bootstrap/claim',
+    '/admin/auth/verify',
+    '/admin/auth/logout',
+    '/admin/storage/sync-supabase',
+  ]);
+
   // Ensure DB is initialized and fresh across stateless serverless invocations (Vercel + Supabase)
   app.use('/api', async (req, res, next) => {
     res.setHeader('Cache-Control', 'no-store, max-age=0');
     try {
       const isWrite = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
-      await syncDatabaseFromSupabaseIfNeeded(IS_VERCEL && isWrite);
+      await syncDatabaseFromSupabaseIfNeeded(isWrite);
+
+      if (isWrite && !ALLOW_WRITE_WITHOUT_SUPABASE.has(req.path) && !isSupabaseBackendActive()) {
+        const diag = getStorageDiagnostics();
+        res.status(503).json({
+          error: diag.supabaseConfigured
+            ? diag.lastError ||
+              'Supabase PostgreSQL tables are not ready. Run migrations 006_app_backend_store.sql and 007_relational_sync_tables.sql in Supabase SQL Editor.'
+            : 'Supabase database is required (local storage is disabled). Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY on the server.',
+        });
+        return;
+      }
+
       next();
     } catch (err) {
       next(err);
@@ -463,8 +486,9 @@ export function createApiApp(): express.Express {
     const diag = getStorageDiagnostics();
     res.json({
       ok: true,
-      storage: isSupabaseBackendActive() ? 'supabase' : 'local',
+      storage: 'supabase',
       supabaseConfigured: diag.supabaseConfigured,
+      supabaseConnected: diag.supabaseConnected,
       relationalTablesActive: diag.relationalTablesActive,
       runtime: IS_VERCEL ? 'vercel' : 'node',
     });
