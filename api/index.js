@@ -1053,6 +1053,45 @@ async function appendAuditLogToSupabase(entry) {
     console.warn("Could not append immutable audit log to Supabase:", error.message);
   }
 }
+var TELEGRAM_DELIVERY_TABLE = "sms_telegram_delivery_logs";
+async function claimTelegramDelivery(params) {
+  const client = getSupabaseAdminClient();
+  if (!client) {
+    return { claimed: true, tableAvailable: false };
+  }
+  const { error } = await client.from(TELEGRAM_DELIVERY_TABLE).insert({
+    event_key: params.eventKey,
+    shop_id: params.shopId,
+    order_id: params.orderId || null,
+    telegram_user_id: params.telegramUserId,
+    event_type: params.eventType || "new_order",
+    status: "queued"
+  });
+  if (!error) {
+    return { claimed: true, tableAvailable: true };
+  }
+  if (isMissingTableError(error)) {
+    return { claimed: true, tableAvailable: false };
+  }
+  const code = String(error.code || "");
+  if (code === "23505") {
+    return { claimed: false, tableAvailable: true };
+  }
+  console.warn("Could not claim Telegram delivery log:", error.message);
+  return { claimed: true, tableAvailable: false };
+}
+async function updateTelegramDeliveryStatus(eventKey, status, errorMessage) {
+  const client = getSupabaseAdminClient();
+  if (!client) return;
+  const { error } = await client.from(TELEGRAM_DELIVERY_TABLE).update({
+    status,
+    error_message: errorMessage ? errorMessage.slice(0, 500) : null,
+    sent_at: status === "sent" ? (/* @__PURE__ */ new Date()).toISOString() : null
+  }).eq("event_key", eventKey);
+  if (error && !isMissingTableError(error)) {
+    console.warn("Could not update Telegram delivery status:", error.message);
+  }
+}
 
 // server/store.ts
 var VALID_ORDER_TRANSITIONS = {
@@ -1758,11 +1797,34 @@ function generateRecoveryPasscode() {
   const bytes = crypto2.randomBytes(6).toString("hex").toUpperCase();
   return `SMS-${bytes.slice(0, 4)}-${bytes.slice(4, 8)}-${bytes.slice(8, 12)}`;
 }
-async function sendTelegramBotAlert(params) {
+function isValidTelegramChatId(value) {
+  return typeof value === "string" && /^-?\d{5,20}$/.test(value.trim());
+}
+function resolvePublicAppOrigin(req) {
+  const configured = (process.env.VITE_APP_URL || "").trim();
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return parsed.origin;
+      }
+    } catch {
+    }
+  }
+  return `${req.protocol}://${req.get("host") || "localhost:3000"}`;
+}
+function sanitizeTelegramTextLine(raw, maxLen = 140) {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/[\r\n\t]+/g, " ").trim().slice(0, maxLen);
+}
+async function sendTelegramBotAlertDetailed(params) {
   const botToken = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
   const chatId = params.chatId.trim();
-  if (!botToken || !chatId) {
-    return false;
+  if (!botToken) {
+    return { ok: false, error: "TELEGRAM_BOT_TOKEN is not configured." };
+  }
+  if (!isValidTelegramChatId(chatId)) {
+    return { ok: false, error: "Invalid Telegram chat ID." };
   }
   try {
     const imgMatch = params.photoDataUrl?.match(/^data:image\/(png|jpeg|jpg|webp);base64,([a-z0-9+/=\s]+)$/i);
@@ -1774,27 +1836,137 @@ async function sendTelegramBotAlert(params) {
       form.append("chat_id", chatId);
       form.append("caption", params.text.slice(0, 1e3));
       form.append("photo", new Blob([buffer], { type: mime }), `receipt.${ext}`);
+      if (params.replyMarkup) {
+        form.append("reply_markup", JSON.stringify(params.replyMarkup));
+      }
       const photoRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendPhoto`, {
         method: "POST",
-        body: form
+        body: form,
+        signal: AbortSignal.timeout(4500)
       });
       if (photoRes.ok) {
-        return true;
+        return { ok: true };
       }
+    }
+    const payload = {
+      chat_id: chatId,
+      text: params.text.slice(0, 4e3),
+      disable_web_page_preview: true
+    };
+    if (params.replyMarkup) {
+      payload.reply_markup = params.replyMarkup;
     }
     const msgRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: params.text.slice(0, 4e3)
-      })
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(4500)
     });
-    return msgRes.ok;
+    if (!msgRes.ok) {
+      const bodyText = await msgRes.text().catch(() => "");
+      return { ok: false, error: `Telegram API HTTP ${msgRes.status}${bodyText ? `: ${bodyText.slice(0, 120)}` : ""}` };
+    }
+    return { ok: true };
   } catch (err) {
-    console.warn("Telegram Bot notification failed:", err instanceof Error ? err.message : "Unknown error");
-    return false;
+    const msg = err instanceof Error ? err.message : "Unknown error";
+    console.warn("Telegram Bot notification failed:", msg);
+    return { ok: false, error: msg };
   }
+}
+async function sendTelegramBotAlert(params) {
+  const result = await sendTelegramBotAlertDetailed(params);
+  return result.ok;
+}
+function buildOwnerOrderTelegramMessage(params) {
+  const { shop, order, ownerAdminUrl, isReceiptUpload } = params;
+  const khrTotal = Math.round(order.total * (shop.exchangeRate || 4100)).toLocaleString("en-US");
+  const maxItems = 15;
+  const itemLines = order.items.slice(0, maxItems).map((item) => {
+    const name = sanitizeTelegramTextLine(item.productName.km || item.productName.en, 80);
+    const variant = item.variantName ? ` (${sanitizeTelegramTextLine(item.variantName, 40)})` : "";
+    return `\u2022 ${name}${variant} \xD7 ${item.quantity} = $${item.total.toFixed(2)}`;
+  });
+  if (order.items.length > maxItems) {
+    itemLines.push(`\u2022 ... +${order.items.length - maxItems} more item(s)`);
+  }
+  const methodLabel = order.paymentMethod === "qr" ? "KHQR / Bank QR" : order.paymentMethod === "admin_link" ? "Telegram Admin Link" : "Cash on Delivery (COD)";
+  const cleanCustomer = sanitizeTelegramTextLine(order.customerName, 100);
+  const cleanPhone = sanitizeTelegramTextLine(order.customerPhone, 40);
+  const cleanTg = sanitizeTelegramTextLine(order.customerTelegram, 60);
+  const cleanAddress = sanitizeTelegramTextLine(
+    [order.deliveryAddress, order.district, order.province].filter(Boolean).join(", "),
+    220
+  );
+  const cleanNotes = sanitizeTelegramTextLine(order.notes, 180);
+  const text = [
+    isReceiptUpload ? `\u{1F9FE} \u179C\u17B7\u1780\u17D2\u1780\u1799\u1794\u178F\u17D2\u179A QR \u1790\u17D2\u1798\u17B8 \xB7 New QR Receipt` : `\u{1F6D2} \u1780\u17B6\u179A\u1794\u1789\u17D2\u1787\u17B6\u1791\u17B7\u1789\u1790\u17D2\u1798\u17B8 \xB7 New Customer Order`,
+    `\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501`,
+    `\u{1F3EA} ${sanitizeTelegramTextLine(shop.name.km, 80)} (${sanitizeTelegramTextLine(shop.name.en, 80)})`,
+    `\u{1F4E6} Order: ${order.orderNumber}`,
+    `\u{1F464} Customer: ${cleanCustomer}`,
+    `\u{1F4DE} Phone: ${cleanPhone}`,
+    cleanTg ? `\u{1F4AC} Telegram: ${cleanTg}` : "",
+    `\u{1F4CD} Address: ${cleanAddress}`,
+    ``,
+    `\u{1F6CD}\uFE0F Items:`,
+    ...itemLines,
+    `\u{1F69A} Shipping (${sanitizeTelegramTextLine(order.shippingMethodName, 60)}): $${order.shippingFee.toFixed(2)}`,
+    order.discountAmount > 0 ? `\u{1F39F}\uFE0F Discount: -$${order.discountAmount.toFixed(2)}` : "",
+    `\u{1F4B0} Total: $${order.total.toFixed(2)} (${khrTotal} \u17DB)`,
+    `\u{1F4B3} Payment: ${methodLabel} \xB7 ${order.paymentStatus}`,
+    cleanNotes ? `\u{1F4DD} Note: ${cleanNotes}` : "",
+    `\u{1F449} Manage Orders: ${ownerAdminUrl}`
+  ].filter(Boolean).join("\n");
+  const replyMarkup = ownerAdminUrl.startsWith("https://") ? {
+    inline_keyboard: [
+      [{ text: "\u{1F4E6} Open Shop Admin / \u1794\u17BE\u1780\u1795\u17D2\u1791\u17B6\u17C6\u1784\u1782\u17D2\u179A\u1794\u17CB\u1782\u17D2\u179A\u1784", url: ownerAdminUrl }]
+    ]
+  } : void 0;
+  return { text, replyMarkup };
+}
+async function prepareOwnerOrderTelegramClaim(params) {
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
+  if (!botToken || params.shop.autoSendTelegramOrderSummary === false) {
+    return null;
+  }
+  const ownerProfile = db.profiles.find((p) => p.id === params.shop.ownerId);
+  const chatId = ownerProfile?.telegramUserId?.trim();
+  if (!isValidTelegramChatId(chatId)) {
+    return null;
+  }
+  const claim = await claimTelegramDelivery({
+    eventKey: params.eventKey,
+    shopId: params.shop.id,
+    orderId: params.orderId,
+    telegramUserId: chatId,
+    eventType: params.eventType
+  });
+  if (!claim.claimed) {
+    return null;
+  }
+  return { chatId };
+}
+async function dispatchOwnerOrderTelegramNotification(params) {
+  const origin = resolvePublicAppOrigin(params.req);
+  const ownerAdminUrl = `${origin}/#/owner`;
+  const { text, replyMarkup } = buildOwnerOrderTelegramMessage({
+    shop: params.shop,
+    order: params.order,
+    ownerAdminUrl,
+    isReceiptUpload: params.isReceiptUpload
+  });
+  const result = await sendTelegramBotAlertDetailed({
+    chatId: params.chatId,
+    text,
+    photoDataUrl: params.order.receiptImageData,
+    replyMarkup
+  });
+  await updateTelegramDeliveryStatus(
+    params.eventKey,
+    result.ok ? "sent" : "failed",
+    result.error
+  );
+  return result.ok;
 }
 function createApiApp() {
   const app2 = express();
@@ -2222,8 +2394,23 @@ function createApiApp() {
         createdAt: now
       });
     }
+    const ownerOrderEventKey = `tg_owner_new_order:${newOrder.id}`;
+    const ownerTelegramClaim = await prepareOwnerOrderTelegramClaim({
+      shop,
+      orderId: newOrder.id,
+      eventKey: ownerOrderEventKey,
+      eventType: receiptImageData ? "new_order_with_receipt" : "new_order"
+    });
     await persistDb();
-    res.status(201).json({ ok: true, order: newOrder });
+    const ownerTelegramNotified = ownerTelegramClaim ? await dispatchOwnerOrderTelegramNotification({
+      req,
+      shop,
+      order: newOrder,
+      chatId: ownerTelegramClaim.chatId,
+      eventKey: ownerOrderEventKey,
+      isReceiptUpload: false
+    }) : false;
+    res.status(201).json({ ok: true, order: newOrder, ownerTelegramNotified });
   });
   app2.post("/api/public/orders/track", (req, res) => {
     const ip = getClientIp(req);
@@ -2365,8 +2552,23 @@ function createApiApp() {
       orderId: order.id,
       createdAt: now
     });
+    const receiptEventKey = `tg_owner_receipt:${order.id}:${now}`;
+    const ownerReceiptClaim = await prepareOwnerOrderTelegramClaim({
+      shop,
+      orderId: order.id,
+      eventKey: receiptEventKey,
+      eventType: "receipt_uploaded"
+    });
     await persistDb();
-    res.json({ ok: true, order });
+    const ownerTelegramNotified = ownerReceiptClaim ? await dispatchOwnerOrderTelegramNotification({
+      req,
+      shop,
+      order,
+      chatId: ownerReceiptClaim.chatId,
+      eventKey: receiptEventKey,
+      isReceiptUpload: true
+    }) : false;
+    res.json({ ok: true, order, ownerTelegramNotified });
   });
   app2.post("/api/owner/auth/telegram-webapp", async (req, res) => {
     const botToken = (process.env.TELEGRAM_BOT_TOKEN || "").trim();

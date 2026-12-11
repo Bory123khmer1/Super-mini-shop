@@ -971,3 +971,66 @@ export async function appendAuditLogToSupabase(entry: AdminLog): Promise<void> {
     console.warn('Could not append immutable audit log to Supabase:', error.message);
   }
 }
+
+const TELEGRAM_DELIVERY_TABLE = 'sms_telegram_delivery_logs';
+
+export async function claimTelegramDelivery(params: {
+  eventKey: string;
+  shopId: string;
+  orderId?: string;
+  telegramUserId: string;
+  eventType?: string;
+}): Promise<{claimed: boolean; tableAvailable: boolean}> {
+  const client = getSupabaseAdminClient();
+  if (!client) {
+    return {claimed: true, tableAvailable: false};
+  }
+
+  const {error} = await client.from(TELEGRAM_DELIVERY_TABLE).insert({
+    event_key: params.eventKey,
+    shop_id: params.shopId,
+    order_id: params.orderId || null,
+    telegram_user_id: params.telegramUserId,
+    event_type: params.eventType || 'new_order',
+    status: 'queued',
+  });
+
+  if (!error) {
+    return {claimed: true, tableAvailable: true};
+  }
+
+  if (isMissingTableError(error)) {
+    return {claimed: true, tableAvailable: false};
+  }
+
+  const code = String((error as {code?: unknown}).code || '');
+  if (code === '23505') {
+    return {claimed: false, tableAvailable: true};
+  }
+
+  console.warn('Could not claim Telegram delivery log:', error.message);
+  return {claimed: true, tableAvailable: false};
+}
+
+export async function updateTelegramDeliveryStatus(
+  eventKey: string,
+  status: 'sent' | 'failed' | 'skipped',
+  errorMessage?: string,
+): Promise<void> {
+  const client = getSupabaseAdminClient();
+  if (!client) return;
+
+  const {error} = await client
+    .from(TELEGRAM_DELIVERY_TABLE)
+    .update({
+      status,
+      error_message: errorMessage ? errorMessage.slice(0, 500) : null,
+      sent_at: status === 'sent' ? new Date().toISOString() : null,
+    })
+    .eq('event_key', eventKey);
+
+  if (error && !isMissingTableError(error)) {
+    console.warn('Could not update Telegram delivery status:', error.message);
+  }
+}
+

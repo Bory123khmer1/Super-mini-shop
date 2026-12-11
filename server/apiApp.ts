@@ -38,6 +38,10 @@ import {
   syncAllDataToSupabase,
   syncDatabaseFromSupabaseIfNeeded,
 } from './store.ts';
+import {
+  claimTelegramDelivery,
+  updateTelegramDeliveryStatus,
+} from './supabaseStore.ts';
 
 interface AuthTokenPayload {
   sub: string;
@@ -370,19 +374,51 @@ function generateRecoveryPasscode(): string {
   return `SMS-${bytes.slice(0, 4)}-${bytes.slice(4, 8)}-${bytes.slice(8, 12)}`;
 }
 
-async function sendTelegramBotAlert(params: {
+function isValidTelegramChatId(value: string | undefined | null): value is string {
+  return typeof value === 'string' && /^-?\d{5,20}$/.test(value.trim());
+}
+
+function resolvePublicAppOrigin(req: Request): string {
+  const configured = (process.env.VITE_APP_URL || '').trim();
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed VITE_APP_URL
+    }
+  }
+  return `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
+}
+
+function sanitizeTelegramTextLine(raw: unknown, maxLen = 140): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\r\n\t]+/g, ' ').trim().slice(0, maxLen);
+}
+
+interface TelegramInlineKeyboardMarkup {
+  inline_keyboard: Array<Array<{text: string; url?: string}>>;
+}
+
+async function sendTelegramBotAlertDetailed(params: {
   chatId: string;
   text: string;
   photoDataUrl?: string;
-}): Promise<boolean> {
+  replyMarkup?: TelegramInlineKeyboardMarkup;
+}): Promise<{ok: boolean; error?: string}> {
   const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
   const chatId = params.chatId.trim();
-  if (!botToken || !chatId) {
-    return false;
+  if (!botToken) {
+    return {ok: false, error: 'TELEGRAM_BOT_TOKEN is not configured.'};
+  }
+  if (!isValidTelegramChatId(chatId)) {
+    return {ok: false, error: 'Invalid Telegram chat ID.'};
   }
 
   try {
-    // If a raster base64 receipt image was attached, send it via sendPhoto so Super Admin sees the receipt right in Telegram
+    // If a raster base64 receipt image was attached, send it via sendPhoto so the recipient sees the receipt right in Telegram
     const imgMatch = params.photoDataUrl?.match(/^data:image\/(png|jpeg|jpg|webp);base64,([a-z0-9+/=\s]+)$/i);
     if (imgMatch) {
       const ext = imgMatch[1].toLowerCase() === 'jpeg' ? 'jpg' : imgMatch[1].toLowerCase();
@@ -392,29 +428,181 @@ async function sendTelegramBotAlert(params: {
       form.append('chat_id', chatId);
       form.append('caption', params.text.slice(0, 1000));
       form.append('photo', new Blob([buffer], {type: mime}), `receipt.${ext}`);
+      if (params.replyMarkup) {
+        form.append('reply_markup', JSON.stringify(params.replyMarkup));
+      }
 
       const photoRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendPhoto`, {
         method: 'POST',
         body: form,
+        signal: AbortSignal.timeout(4500),
       });
       if (photoRes.ok) {
-        return true;
+        return {ok: true};
       }
+    }
+
+    const payload: Record<string, unknown> = {
+      chat_id: chatId,
+      text: params.text.slice(0, 4000),
+      disable_web_page_preview: true,
+    };
+    if (params.replyMarkup) {
+      payload.reply_markup = params.replyMarkup;
     }
 
     const msgRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: params.text.slice(0, 4000),
-      }),
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(4500),
     });
-    return msgRes.ok;
+    if (!msgRes.ok) {
+      const bodyText = await msgRes.text().catch(() => '');
+      return {ok: false, error: `Telegram API HTTP ${msgRes.status}${bodyText ? `: ${bodyText.slice(0, 120)}` : ''}`};
+    }
+    return {ok: true};
   } catch (err) {
-    console.warn('Telegram Bot notification failed:', err instanceof Error ? err.message : 'Unknown error');
-    return false;
+    const msg = err instanceof Error ? err.message : 'Unknown error';
+    console.warn('Telegram Bot notification failed:', msg);
+    return {ok: false, error: msg};
   }
+}
+
+async function sendTelegramBotAlert(params: {
+  chatId: string;
+  text: string;
+  photoDataUrl?: string;
+}): Promise<boolean> {
+  const result = await sendTelegramBotAlertDetailed(params);
+  return result.ok;
+}
+
+function buildOwnerOrderTelegramMessage(params: {
+  shop: Shop;
+  order: Order;
+  ownerAdminUrl: string;
+  isReceiptUpload?: boolean;
+}): {text: string; replyMarkup?: TelegramInlineKeyboardMarkup} {
+  const {shop, order, ownerAdminUrl, isReceiptUpload} = params;
+  const khrTotal = Math.round(order.total * (shop.exchangeRate || 4100)).toLocaleString('en-US');
+  const maxItems = 15;
+  const itemLines = order.items.slice(0, maxItems).map((item) => {
+    const name = sanitizeTelegramTextLine(item.productName.km || item.productName.en, 80);
+    const variant = item.variantName ? ` (${sanitizeTelegramTextLine(item.variantName, 40)})` : '';
+    return `• ${name}${variant} × ${item.quantity} = $${item.total.toFixed(2)}`;
+  });
+  if (order.items.length > maxItems) {
+    itemLines.push(`• ... +${order.items.length - maxItems} more item(s)`);
+  }
+
+  const methodLabel =
+    order.paymentMethod === 'qr'
+      ? 'KHQR / Bank QR'
+      : order.paymentMethod === 'admin_link'
+        ? 'Telegram Admin Link'
+        : 'Cash on Delivery (COD)';
+
+  const cleanCustomer = sanitizeTelegramTextLine(order.customerName, 100);
+  const cleanPhone = sanitizeTelegramTextLine(order.customerPhone, 40);
+  const cleanTg = sanitizeTelegramTextLine(order.customerTelegram, 60);
+  const cleanAddress = sanitizeTelegramTextLine(
+    [order.deliveryAddress, order.district, order.province].filter(Boolean).join(', '),
+    220,
+  );
+  const cleanNotes = sanitizeTelegramTextLine(order.notes, 180);
+
+  const text = [
+    isReceiptUpload
+      ? `🧾 វិក្កយបត្រ QR ថ្មី · New QR Receipt`
+      : `🛒 ការបញ្ជាទិញថ្មី · New Customer Order`,
+    `━━━━━━━━━━━━━━━━━━`,
+    `🏪 ${sanitizeTelegramTextLine(shop.name.km, 80)} (${sanitizeTelegramTextLine(shop.name.en, 80)})`,
+    `📦 Order: ${order.orderNumber}`,
+    `👤 Customer: ${cleanCustomer}`,
+    `📞 Phone: ${cleanPhone}`,
+    cleanTg ? `💬 Telegram: ${cleanTg}` : '',
+    `📍 Address: ${cleanAddress}`,
+    ``,
+    `🛍️ Items:`,
+    ...itemLines,
+    `🚚 Shipping (${sanitizeTelegramTextLine(order.shippingMethodName, 60)}): $${order.shippingFee.toFixed(2)}`,
+    order.discountAmount > 0 ? `🎟️ Discount: -$${order.discountAmount.toFixed(2)}` : '',
+    `💰 Total: $${order.total.toFixed(2)} (${khrTotal} ៛)`,
+    `💳 Payment: ${methodLabel} · ${order.paymentStatus}`,
+    cleanNotes ? `📝 Note: ${cleanNotes}` : '',
+    `👉 Manage Orders: ${ownerAdminUrl}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const replyMarkup: TelegramInlineKeyboardMarkup | undefined = ownerAdminUrl.startsWith('https://')
+    ? {
+        inline_keyboard: [
+          [{text: '📦 Open Shop Admin / បើកផ្ទាំងគ្រប់គ្រង', url: ownerAdminUrl}],
+        ],
+      }
+    : undefined;
+
+  return {text, replyMarkup};
+}
+
+async function prepareOwnerOrderTelegramClaim(params: {
+  shop: Shop;
+  orderId: string;
+  eventKey: string;
+  eventType: string;
+}): Promise<{chatId: string} | null> {
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (!botToken || params.shop.autoSendTelegramOrderSummary === false) {
+    return null;
+  }
+  const ownerProfile = db.profiles.find((p) => p.id === params.shop.ownerId);
+  const chatId = ownerProfile?.telegramUserId?.trim();
+  if (!isValidTelegramChatId(chatId)) {
+    return null;
+  }
+  const claim = await claimTelegramDelivery({
+    eventKey: params.eventKey,
+    shopId: params.shop.id,
+    orderId: params.orderId,
+    telegramUserId: chatId,
+    eventType: params.eventType,
+  });
+  if (!claim.claimed) {
+    return null;
+  }
+  return {chatId};
+}
+
+async function dispatchOwnerOrderTelegramNotification(params: {
+  req: Request;
+  shop: Shop;
+  order: Order;
+  chatId: string;
+  eventKey: string;
+  isReceiptUpload?: boolean;
+}): Promise<boolean> {
+  const origin = resolvePublicAppOrigin(params.req);
+  const ownerAdminUrl = `${origin}/#/owner`;
+  const {text, replyMarkup} = buildOwnerOrderTelegramMessage({
+    shop: params.shop,
+    order: params.order,
+    ownerAdminUrl,
+    isReceiptUpload: params.isReceiptUpload,
+  });
+  const result = await sendTelegramBotAlertDetailed({
+    chatId: params.chatId,
+    text,
+    photoDataUrl: params.order.receiptImageData,
+    replyMarkup,
+  });
+  await updateTelegramDeliveryStatus(
+    params.eventKey,
+    result.ok ? 'sent' : 'failed',
+    result.error,
+  );
+  return result.ok;
 }
 
 export function createApiApp(): express.Express {
@@ -947,8 +1135,28 @@ export function createApiApp(): express.Express {
       });
     }
 
+    const ownerOrderEventKey = `tg_owner_new_order:${newOrder.id}`;
+    const ownerTelegramClaim = await prepareOwnerOrderTelegramClaim({
+      shop,
+      orderId: newOrder.id,
+      eventKey: ownerOrderEventKey,
+      eventType: receiptImageData ? 'new_order_with_receipt' : 'new_order',
+    });
+
     await persistDb();
-    res.status(201).json({ok: true, order: newOrder});
+
+    const ownerTelegramNotified = ownerTelegramClaim
+      ? await dispatchOwnerOrderTelegramNotification({
+          req,
+          shop,
+          order: newOrder,
+          chatId: ownerTelegramClaim.chatId,
+          eventKey: ownerOrderEventKey,
+          isReceiptUpload: false,
+        })
+      : false;
+
+    res.status(201).json({ok: true, order: newOrder, ownerTelegramNotified});
   });
 
   app.post('/api/public/orders/track', (req, res) => {
@@ -1118,8 +1326,28 @@ export function createApiApp(): express.Express {
       createdAt: now,
     });
 
+    const receiptEventKey = `tg_owner_receipt:${order.id}:${now}`;
+    const ownerReceiptClaim = await prepareOwnerOrderTelegramClaim({
+      shop,
+      orderId: order.id,
+      eventKey: receiptEventKey,
+      eventType: 'receipt_uploaded',
+    });
+
     await persistDb();
-    res.json({ok: true, order});
+
+    const ownerTelegramNotified = ownerReceiptClaim
+      ? await dispatchOwnerOrderTelegramNotification({
+          req,
+          shop,
+          order,
+          chatId: ownerReceiptClaim.chatId,
+          eventKey: receiptEventKey,
+          isReceiptUpload: true,
+        })
+      : false;
+
+    res.json({ok: true, order, ownerTelegramNotified});
   });
 
   // =========================================================================

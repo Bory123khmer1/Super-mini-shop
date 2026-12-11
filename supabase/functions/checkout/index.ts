@@ -109,5 +109,59 @@ serve(async (req) => {
     return new Response(JSON.stringify({error: error.message}), {status: 400});
   }
 
-  return new Response(JSON.stringify({order}), {headers: {'Content-Type': 'application/json'}});
+  // Send instant Telegram notification to the shop owner when configured
+  let ownerTelegramNotified = false;
+  try {
+    const botToken = Deno.env.get('TELEGRAM_BOT_TOKEN');
+    if (botToken && order?.id) {
+      const {data: shop} = await supabase
+        .from('shops')
+        .select('id, owner_id, name_km, name_en, exchange_rate, auto_send_telegram_order_summary')
+        .eq('id', shopId)
+        .maybeSingle();
+
+      if (shop && shop.auto_send_telegram_order_summary !== false) {
+        const {data: owner} = await supabase
+          .from('profiles')
+          .select('telegram_user_id')
+          .eq('id', shop.owner_id)
+          .maybeSingle();
+
+        const chatId = typeof owner?.telegram_user_id === 'string' ? owner.telegram_user_id.trim() : '';
+        if (/^-?\d{5,20}$/.test(chatId)) {
+          const eventKey = `tg_owner_new_order:${order.id}`;
+          const {error: dedupeErr} = await supabase.from('telegram_notifications').insert({
+            shop_id: shopId,
+            telegram_user_id: chatId,
+            event_key: eventKey,
+            status: 'queued',
+          });
+          if (!dedupeErr) {
+            const khrTotal = Math.round(total * Number(shop.exchange_rate || 4100)).toLocaleString('en-US');
+            const summaryText = [
+              `🛒 ការបញ្ជាទិញថ្មី · New Customer Order`,
+              `🏪 ${shop.name_km} (${shop.name_en})`,
+              `📦 Order: ${orderNumber}`,
+              `👤 Customer: ${String(customer.name || '').slice(0, 100)} (${String(customer.phone || '').slice(0, 40)})`,
+              `💰 Total: $${total.toFixed(2)} (${khrTotal} ៛)`,
+              `💳 Payment: ${String(customer.paymentMethod || 'cod').toUpperCase()}`,
+            ].join('\n');
+
+            const tgRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({chat_id: chatId, text: summaryText}),
+            });
+            ownerTelegramNotified = tgRes.ok;
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-fatal: order is already saved
+  }
+
+  return new Response(JSON.stringify({order, ownerTelegramNotified}), {
+    headers: {'Content-Type': 'application/json'},
+  });
 });

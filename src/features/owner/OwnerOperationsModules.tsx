@@ -2096,13 +2096,13 @@ export const OwnerReportsAndLinkModule: React.FC<{
                 <div>
                   <div className="font-bold text-[#1e2547]">
                     {isKm
-                      ? 'រៀបចំសារ Telegram និងតំណបង់ប្រាក់ដោយស្វ័យប្រវត្តិពេលមានការបញ្ជាទិញថ្មី'
-                      : 'Auto-prepare Telegram payment link & order summary on new orders'}
+                      ? 'ផ្ញើសារជូនដំណឹង Telegram ភ្លាមៗទៅម្ចាស់ហាង និងរៀបចំតំណបង់ប្រាក់ពេលមានការកម្ម៉ង់ថ្មី'
+                      : 'Instant owner Telegram alerts & auto-prepared payment link on new orders'}
                   </div>
                   <div className="mt-0.5 text-[11px] text-[#7880a0]">
                     {isKm
-                      ? 'ជួយឱ្យអ្នកចុចផ្ញើវិក្កយបត្រ និងតំណបង់ប្រាក់ទៅអតិថិជនបានភ្លាមៗក្នុង ១ ចុច'
-                      : 'Lets you send an itemized invoice and QR payment link to buyers in one click.'}
+                      ? 'Bot នឹងផ្ញើព័ត៌មានការបញ្ជាទិញថ្មី (និងរូបភាពវិក្កយបត្រ QR) ទៅ Telegram របស់អ្នកភ្លាមៗ រួមទាំងតំណបង់ប្រាក់សម្រាប់អតិថិជន'
+                      : 'Bot immediately sends new order details (and QR receipts) to your Telegram account and prepares the customer invoice link.'}
                   </div>
                 </div>
               </label>
