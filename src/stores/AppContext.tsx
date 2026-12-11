@@ -101,7 +101,15 @@ async function fetchApiJson<T extends {error?: string}>(
 
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      const res = await fetch(url, init);
+      const mergedHeaders = new Headers(init.headers);
+      if (!mergedHeaders.has('X-Requested-With')) {
+        mergedHeaders.set('X-Requested-With', 'XMLHttpRequest');
+      }
+      const res = await fetch(url, {
+        ...init,
+        credentials: 'same-origin',
+        headers: mergedHeaders,
+      });
       lastStatus = res.status;
       lastNetworkError = false;
       const rawText = await res.text();
@@ -413,14 +421,16 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   const [isSyncing, setIsSyncing] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  // Strict in-memory auth state (NEVER localStorage/sessionStorage)
-  const [ownerBearerToken, setOwnerBearerToken] = useState<string | null>(null);
+  // Strict in-memory + HttpOnly cookie auth state (NEVER localStorage/sessionStorage)
+  const [ownerAuthenticated, setOwnerAuthenticated] = useState(false);
+  const ownerAuthenticatedRef = useRef(false);
   const ownerBearerTokenRef = useRef<string | null>(null);
   const [ownerProfile, setOwnerProfile] = useState<Profile | null>(null);
   const [ownerShopId, setOwnerShopId] = useState<string | null>(null);
   const [ownerRecoveryCode, setOwnerRecoveryCode] = useState<string | null>(null);
 
-  const [adminBearerToken, setAdminBearerToken] = useState<string | null>(null);
+  const [adminAuthenticated, setAdminAuthenticated] = useState(false);
+  const adminAuthenticatedRef = useRef(false);
   const adminBearerTokenRef = useRef<string | null>(null);
   const [adminSessionExpiresAt, setAdminSessionExpiresAt] = useState<string | null>(null);
   const [adminBootstrapStatus, setAdminBootstrapStatus] = useState<AdminBootstrapStatus | null>(null);
@@ -428,8 +438,15 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
 
   const processedIdempotencyKeysRef = useRef<Set<string>>(new Set());
 
+  const buildAuthHeaders = useCallback((token: string | null, json = false): Record<string, string> => {
+    const headers: Record<string, string> = {'X-Requested-With': 'XMLHttpRequest'};
+    if (json) headers['Content-Type'] = 'application/json';
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return headers;
+  }, []);
+
   const currentProfile = useMemo<Profile | null>(() => {
-    if (adminBearerToken && workspace === 'admin') {
+    if (adminAuthenticated && workspace === 'admin') {
       return {
         id: 'prof-admin-1',
         telegramUserId: 'admin',
@@ -440,7 +457,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       };
     }
     return ownerProfile || null;
-  }, [adminBearerToken, adminActorName, workspace, ownerProfile]);
+  }, [adminAuthenticated, adminActorName, workspace, ownerProfile]);
 
   const currentOwnerShop = useMemo(
     () => (ownerShopId ? shops.find((s) => s.id === ownerShopId) : undefined),
@@ -619,110 +636,124 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     };
   }, [scopeKey, currentOwnerShop, orders]);
 
-  const hydrateOwnerWorkspace = useCallback(async (token: string): Promise<boolean> => {
-    try {
-      const res = await fetch('/api/owner/workspace', {
-        headers: {Authorization: `Bearer ${token}`},
-      });
-      if (!res.ok) return false;
-      const data = (await res.json()) as {
-        profile: Profile;
-        shop: Shop;
-        categories: Category[];
-        products: Product[];
-        stockMovements: StockMovement[];
-        customers: Customer[];
-        shippingMethods: ShippingMethod[];
-        deliveryZones: DeliveryZone[];
-        coupons: Coupon[];
-        banners: Banner[];
-        orders: Order[];
-        notifications: NotificationItem[];
-        subscription: Subscription | null;
-        platformPayments: PlatformPayment[];
-        tickets: SupportTicket[];
-      };
+  const hydrateOwnerWorkspace = useCallback(
+    async (token?: string | null): Promise<boolean> => {
+      try {
+        const res = await fetch('/api/owner/workspace', {
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: buildAuthHeaders(token ?? ownerBearerTokenRef.current),
+        });
+        if (!res.ok) return false;
+        const data = (await res.json()) as {
+          profile: Profile;
+          shop: Shop;
+          categories: Category[];
+          products: Product[];
+          stockMovements: StockMovement[];
+          customers: Customer[];
+          shippingMethods: ShippingMethod[];
+          deliveryZones: DeliveryZone[];
+          coupons: Coupon[];
+          banners: Banner[];
+          orders: Order[];
+          notifications: NotificationItem[];
+          subscription: Subscription | null;
+          platformPayments: PlatformPayment[];
+          tickets: SupportTicket[];
+        };
 
-      setOwnerProfile(data.profile);
-      setOwnerShopId(data.shop.id);
-      setShops((prev) =>
-        prev.some((s) => s.id === data.shop.id)
-          ? prev.map((s) => (s.id === data.shop.id ? data.shop : s))
-          : [data.shop, ...prev],
-      );
-      setCategories((prev) => [
-        ...prev.filter((c) => c.shopId !== data.shop.id),
-        ...(data.categories || []),
-      ]);
-      setProducts((prev) => [
-        ...prev.filter((p) => p.shopId !== data.shop.id),
-        ...(data.products || []),
-      ]);
-      setShippingMethods((prev) => [
-        ...prev.filter((m) => m.shopId !== data.shop.id),
-        ...(data.shippingMethods || []),
-      ]);
-      setDeliveryZones((prev) => [
-        ...prev.filter((z) => z.shopId !== data.shop.id),
-        ...(data.deliveryZones || []),
-      ]);
-      setBanners((prev) => [
-        ...prev.filter((b) => b.shopId !== data.shop.id),
-        ...(data.banners || []),
-      ]);
-      setStockMovements(data.stockMovements || []);
-      setCustomers(data.customers || []);
-      setCoupons(data.coupons || []);
-      setOrders(data.orders || []);
-      setNotifications(data.notifications || []);
-      setPlatformPayments(data.platformPayments || []);
-      setTickets(data.tickets || []);
-      if (data.subscription) {
-        setSubscriptions([data.subscription]);
+        ownerAuthenticatedRef.current = true;
+        setOwnerAuthenticated(true);
+        setOwnerProfile(data.profile);
+        setOwnerShopId(data.shop.id);
+        setShops((prev) =>
+          prev.some((s) => s.id === data.shop.id)
+            ? prev.map((s) => (s.id === data.shop.id ? data.shop : s))
+            : [data.shop, ...prev],
+        );
+        setCategories((prev) => [
+          ...prev.filter((c) => c.shopId !== data.shop.id),
+          ...(data.categories || []),
+        ]);
+        setProducts((prev) => [
+          ...prev.filter((p) => p.shopId !== data.shop.id),
+          ...(data.products || []),
+        ]);
+        setShippingMethods((prev) => [
+          ...prev.filter((m) => m.shopId !== data.shop.id),
+          ...(data.shippingMethods || []),
+        ]);
+        setDeliveryZones((prev) => [
+          ...prev.filter((z) => z.shopId !== data.shop.id),
+          ...(data.deliveryZones || []),
+        ]);
+        setBanners((prev) => [
+          ...prev.filter((b) => b.shopId !== data.shop.id),
+          ...(data.banners || []),
+        ]);
+        setStockMovements(data.stockMovements || []);
+        setCustomers(data.customers || []);
+        setCoupons(data.coupons || []);
+        setOrders(data.orders || []);
+        setNotifications(data.notifications || []);
+        setPlatformPayments(data.platformPayments || []);
+        setTickets(data.tickets || []);
+        if (data.subscription) {
+          setSubscriptions([data.subscription]);
+        }
+        setActiveStoreSlug(data.shop.slug);
+        return true;
+      } catch {
+        return false;
       }
-      setActiveStoreSlug(data.shop.slug);
-      return true;
-    } catch {
-      return false;
-    }
-  }, []);
+    },
+    [buildAuthHeaders],
+  );
 
-  const hydrateAdminConsole = useCallback(async (token: string): Promise<boolean> => {
-    try {
-      const res = await fetch('/api/admin/console-data', {
-        headers: {Authorization: `Bearer ${token}`},
-      });
-      if (!res.ok) return false;
-      const data = (await res.json()) as {
-        profiles: Profile[];
-        shops: Shop[];
-        shopTypes: ShopTypeConfig[];
-        plans: SubscriptionPlan[];
-        subscriptions: Subscription[];
-        platformPayments: PlatformPayment[];
-        tickets: SupportTicket[];
-        adminLogs: AdminLog[];
-        systemSettings: SystemSettings;
-      };
-      setProfiles(data.profiles || []);
-      setShops(data.shops || []);
-      setShopTypes(data.shopTypes || []);
-      setPlans(data.plans || []);
-      setSubscriptions(data.subscriptions || []);
-      setPlatformPayments(data.platformPayments || []);
-      setTickets(data.tickets || []);
-      setAdminLogs(data.adminLogs || []);
-      if (data.systemSettings) setSystemSettings(data.systemSettings);
-      return true;
-    } catch {
-      return false;
-    }
-  }, []);
+  const hydrateAdminConsole = useCallback(
+    async (token?: string | null): Promise<boolean> => {
+      try {
+        const res = await fetch('/api/admin/console-data', {
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: buildAuthHeaders(token ?? adminBearerTokenRef.current),
+        });
+        if (!res.ok) return false;
+        const data = (await res.json()) as {
+          profiles: Profile[];
+          shops: Shop[];
+          shopTypes: ShopTypeConfig[];
+          plans: SubscriptionPlan[];
+          subscriptions: Subscription[];
+          platformPayments: PlatformPayment[];
+          tickets: SupportTicket[];
+          adminLogs: AdminLog[];
+          systemSettings: SystemSettings;
+        };
+        adminAuthenticatedRef.current = true;
+        setAdminAuthenticated(true);
+        setProfiles(data.profiles || []);
+        setShops(data.shops || []);
+        setShopTypes(data.shopTypes || []);
+        setPlans(data.plans || []);
+        setSubscriptions(data.subscriptions || []);
+        setPlatformPayments(data.platformPayments || []);
+        setTickets(data.tickets || []);
+        setAdminLogs(data.adminLogs || []);
+        if (data.systemSettings) setSystemSettings(data.systemSettings);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [buildAuthHeaders],
+  );
 
   // Real Server-Backed Sync Engine Runner
   const triggerSyncNow = useCallback(async () => {
+    if (!isOnline || isSyncing || !ownerAuthenticatedRef.current) return;
     const token = ownerBearerTokenRef.current;
-    if (!isOnline || isSyncing || !token) return;
     const ops = await loadSyncOperations(scopeKey);
     const pendingCount = ops.filter((o) => o.status === 'pending' || o.status === 'failed').length;
     if (pendingCount === 0) return;
@@ -739,10 +770,8 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
               const incoming = op.payload as unknown as Product;
               const res = await fetch('/api/owner/products', {
                 method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${token}`,
-                },
+                credentials: 'same-origin',
+                headers: buildAuthHeaders(token, true),
                 body: JSON.stringify({product: incoming, baseVersion: op.baseVersion}),
               });
               const data = (await res.json().catch(() => ({}))) as {
@@ -775,7 +804,8 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
             if (op.entityType === 'product' && op.operation === 'archive') {
               const res = await fetch(`/api/owner/products/${encodeURIComponent(op.entityId)}/archive`, {
                 method: 'POST',
-                headers: {Authorization: `Bearer ${token}`},
+                credentials: 'same-origin',
+                headers: buildAuthHeaders(token),
               });
               const data = (await res.json().catch(() => ({}))) as {product?: Product; error?: string};
               if (!res.ok) {
@@ -803,20 +833,20 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     } finally {
       setIsSyncing(false);
     }
-  }, [isOnline, isSyncing, scopeKey, pushToast]);
+  }, [isOnline, isSyncing, scopeKey, pushToast, buildAuthHeaders]);
 
   useEffect(() => {
-    if (isOnline && ownerBearerToken) {
+    if (isOnline && ownerAuthenticated) {
       void triggerSyncNow();
     }
     const onVisibility = () => {
-      if (document.visibilityState === 'visible' && isOnline && ownerBearerToken) {
+      if (document.visibilityState === 'visible' && isOnline && ownerAuthenticated) {
         void triggerSyncNow();
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
     const interval = setInterval(() => {
-      if (isOnline && ownerBearerToken) {
+      if (isOnline && ownerAuthenticated) {
         void triggerSyncNow();
       }
     }, 10000);
@@ -824,23 +854,21 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       document.removeEventListener('visibilitychange', onVisibility);
       clearInterval(interval);
     };
-  }, [isOnline, ownerBearerToken, triggerSyncNow]);
+  }, [isOnline, ownerAuthenticated, triggerSyncNow]);
 
   const resolveSyncConflict = async (opId: string, resolution: 'keep_local' | 'accept_server') => {
     const op = syncOutbox.find((o) => o.id === opId);
     const token = ownerBearerTokenRef.current;
     if (!op) return;
 
-    if (resolution === 'keep_local' && op.entityType === 'product' && token) {
+    if (resolution === 'keep_local' && op.entityType === 'product' && ownerAuthenticatedRef.current) {
       const incoming = op.payload as unknown as Product;
       const serverSnap = op.conflictServerSnapshot as Partial<Product> | undefined;
       const nextBaseVersion = typeof serverSnap?.version === 'number' ? serverSnap.version : incoming.version;
       const res = await fetch('/api/owner/products', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(token, true),
         body: JSON.stringify({
           product: {...incoming, version: nextBaseVersion},
           baseVersion: nextBaseVersion,
@@ -885,8 +913,9 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     if (!result.ok || !result.data.token) {
       return {ok: false, error: result.data.error || 'Invalid credentials.'};
     }
+    ownerAuthenticatedRef.current = true;
+    setOwnerAuthenticated(true);
     ownerBearerTokenRef.current = result.data.token;
-    setOwnerBearerToken(result.data.token);
     setOwnerRecoveryCode(null);
     await hydrateOwnerWorkspace(result.data.token);
     pushToast('success', `Signed in as @${result.data.profile?.username || username}.`);
@@ -928,8 +957,9 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     if (!data.token) {
       return {ok: false, error: data.error || 'Telegram WebApp verification failed.'};
     }
+    ownerAuthenticatedRef.current = true;
+    setOwnerAuthenticated(true);
     ownerBearerTokenRef.current = data.token;
-    setOwnerBearerToken(data.token);
     await Promise.all([
       hydrateOwnerWorkspace(data.token),
       refreshPublicBootstrap(),
@@ -1032,8 +1062,9 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       return {ok: false, error: msg};
     }
 
+    ownerAuthenticatedRef.current = true;
+    setOwnerAuthenticated(true);
     ownerBearerTokenRef.current = data.token;
-    setOwnerBearerToken(data.token);
     setOwnerProfile(data.profile);
     setOwnerShopId(data.shop.id);
     setOwnerRecoveryCode(data.recoveryCode || null);
@@ -1084,8 +1115,9 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     if (!result.ok || !data.token || !data.shop) {
       return {ok: false, error: data.error || 'Could not publish shop.'};
     }
+    ownerAuthenticatedRef.current = true;
+    setOwnerAuthenticated(true);
     ownerBearerTokenRef.current = data.token;
-    setOwnerBearerToken(data.token);
     setOwnerRecoveryCode(null);
     await Promise.all([
       hydrateOwnerWorkspace(data.token),
@@ -1099,15 +1131,13 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     currentPasscode,
     newPasscode,
   ) => {
+    if (!ownerAuthenticatedRef.current) return {ok: false, error: 'Owner authentication required.'};
     const token = ownerBearerTokenRef.current;
-    if (!token) return {ok: false, error: 'Owner authentication required.'};
     try {
       const res = await fetch('/api/owner/auth/change-password', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(token, true),
         body: JSON.stringify({currentPasscode, newPasscode}),
       });
       const data = (await res.json()) as {ok?: boolean; error?: string};
@@ -1122,15 +1152,15 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
 
   const logoutShopOwner = async (returnToHub = true) => {
     const token = ownerBearerTokenRef.current;
-    if (token) {
-      await fetch('/api/owner/auth/logout', {
-        method: 'POST',
-        headers: {Authorization: `Bearer ${token}`},
-      }).catch(() => {});
-    }
+    await fetch('/api/owner/auth/logout', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token),
+    }).catch(() => {});
     await clearPrivateScopedData(scopeKey).catch(() => {});
+    ownerAuthenticatedRef.current = false;
+    setOwnerAuthenticated(false);
     ownerBearerTokenRef.current = null;
-    setOwnerBearerToken(null);
     setOwnerProfile(null);
     setOwnerShopId(null);
     setOwnerRecoveryCode(null);
@@ -1144,6 +1174,9 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     setSubscriptions([]);
     await refreshPublicBootstrap();
     if (returnToHub) {
+      if (window.location.hash === '#/owner' || window.location.hash === '#/onboarding') {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
       setWorkspace('hub');
     }
     pushToast('info', 'Signed out and cleared local private owner cache.');
@@ -1207,15 +1240,13 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
 
   // Owner Shop & Catalog Operations
   const updateShop: AppContextValue['updateShop'] = async (_shopId, patch) => {
+    if (!ownerAuthenticatedRef.current) return {ok: false, error: 'Owner authentication required.'};
     const token = ownerBearerTokenRef.current;
-    if (!token) return {ok: false, error: 'Owner authentication required.'};
     try {
       const res = await fetch('/api/owner/shop', {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(token, true),
         body: JSON.stringify(patch),
       });
       const data = (await res.json()) as {ok?: boolean; shop?: Shop; error?: string};
@@ -1264,18 +1295,16 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       }
     }
 
-    const token = ownerBearerTokenRef.current;
-    if (!token) {
+    if (!ownerAuthenticatedRef.current) {
       pushToast('error', 'Owner authentication required.');
       return {ok: false, error: 'Owner authentication required.'};
     }
+    const token = ownerBearerTokenRef.current;
 
     const res = await fetch('/api/owner/products', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify({product, baseVersion: product.version}),
     });
     const data = (await res.json().catch(() => ({}))) as {
@@ -1347,11 +1376,12 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       return;
     }
 
+    if (!ownerAuthenticatedRef.current) return;
     const token = ownerBearerTokenRef.current;
-    if (!token) return;
     const res = await fetch(`/api/owner/products/${encodeURIComponent(productId)}/archive`, {
       method: 'POST',
-      headers: {Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token),
     });
     const data = (await res.json().catch(() => ({}))) as {product?: Product; error?: string};
     if (!res.ok || !data.product) {
@@ -1363,11 +1393,12 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   };
 
   const duplicateProduct = async (productId: string) => {
+    if (!ownerAuthenticatedRef.current) return;
     const token = ownerBearerTokenRef.current;
-    if (!token) return;
     const res = await fetch(`/api/owner/products/${encodeURIComponent(productId)}/duplicate`, {
       method: 'POST',
-      headers: {Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token),
     });
     const data = (await res.json().catch(() => ({}))) as {product?: Product; error?: string};
     if (!res.ok || !data.product) {
@@ -1382,16 +1413,14 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     if (!isOnline) {
       return {ok: false, error: 'Official stock adjustments require an online connection.'};
     }
+    if (!ownerAuthenticatedRef.current) return {ok: false, error: 'Owner authentication required.'};
     const token = ownerBearerTokenRef.current;
-    if (!token) return {ok: false, error: 'Owner authentication required.'};
 
     try {
       const res = await fetch('/api/owner/inventory/adjust', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(token, true),
         body: JSON.stringify({
           productId: params.productId,
           variantId: params.variantId,
@@ -1421,11 +1450,12 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   };
 
   const saveCategory = async (cat: Category) => {
+    if (!ownerAuthenticatedRef.current) return;
     const token = ownerBearerTokenRef.current;
-    if (!token) return;
     const res = await fetch('/api/owner/categories', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify(cat),
     });
     const data = (await res.json().catch(() => ({}))) as {category?: Category; error?: string};
@@ -1442,11 +1472,12 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   };
 
   const deleteCategory = async (id: string) => {
+    if (!ownerAuthenticatedRef.current) return;
     const token = ownerBearerTokenRef.current;
-    if (!token) return;
     const res = await fetch(`/api/owner/categories/${encodeURIComponent(id)}`, {
       method: 'DELETE',
-      headers: {Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token),
     });
     if (!res.ok) {
       pushToast('error', 'Could not delete category.');
@@ -1457,11 +1488,12 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   };
 
   const saveCoupon = async (coupon: Coupon) => {
+    if (!ownerAuthenticatedRef.current) return;
     const token = ownerBearerTokenRef.current;
-    if (!token) return;
     const res = await fetch('/api/owner/coupons', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify(coupon),
     });
     const data = (await res.json().catch(() => ({}))) as {coupon?: Coupon; error?: string};
@@ -1478,11 +1510,12 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   };
 
   const saveShippingMethod = async (method: ShippingMethod) => {
+    if (!ownerAuthenticatedRef.current) return;
     const token = ownerBearerTokenRef.current;
-    if (!token) return;
     const res = await fetch('/api/owner/shipping-methods', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify(method),
     });
     const data = (await res.json().catch(() => ({}))) as {shippingMethod?: ShippingMethod; error?: string};
@@ -1499,11 +1532,12 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   };
 
   const saveDeliveryZone = async (zone: DeliveryZone) => {
+    if (!ownerAuthenticatedRef.current) return;
     const token = ownerBearerTokenRef.current;
-    if (!token) return;
     const res = await fetch('/api/owner/delivery-zones', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify(zone),
     });
     const data = (await res.json().catch(() => ({}))) as {deliveryZone?: DeliveryZone; error?: string};
@@ -1520,11 +1554,12 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   };
 
   const saveBanner = async (banner: Banner) => {
+    if (!ownerAuthenticatedRef.current) return;
     const token = ownerBearerTokenRef.current;
-    if (!token) return;
     const res = await fetch('/api/owner/banners', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify(banner),
     });
     const data = (await res.json().catch(() => ({}))) as {banner?: Banner; error?: string};
@@ -1583,7 +1618,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       return {ok: false, error: data.error || 'Order submission failed.'};
     }
     setSharedOrder(data.order);
-    if (ownerBearerTokenRef.current && ownerShopId === input.shopId) {
+    if (ownerAuthenticatedRef.current && ownerShopId === input.shopId) {
       await hydrateOwnerWorkspace(ownerBearerTokenRef.current);
     } else {
       await refreshPublicBootstrap();
@@ -1657,7 +1692,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       return {ok: false, error: data.error};
     }
     setSharedOrder(data.order);
-    if (ownerBearerTokenRef.current && ownerShopId === data.order.shopId) {
+    if (ownerAuthenticatedRef.current && ownerShopId === data.order.shopId) {
       setOrders((prev) => prev.map((o) => (o.id === data.order!.id ? data.order! : o)));
     }
     pushToast('success', 'Receipt uploaded! Pending shop owner verification.');
@@ -1690,11 +1725,12 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     toStatus,
     note = '',
   ) => {
+    if (!ownerAuthenticatedRef.current) return {ok: false, error: 'Owner authentication required.'};
     const token = ownerBearerTokenRef.current;
-    if (!token) return {ok: false, error: 'Owner authentication required.'};
     const res = await fetch(`/api/owner/orders/${encodeURIComponent(orderId)}/transition`, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify({toStatus, note}),
     });
     const data = (await res.json().catch(() => ({}))) as {order?: Order; error?: string};
@@ -1715,11 +1751,12 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     decision,
     note = '',
   ) => {
+    if (!ownerAuthenticatedRef.current) return;
     const token = ownerBearerTokenRef.current;
-    if (!token) return;
     const res = await fetch(`/api/owner/orders/${encodeURIComponent(orderId)}/verify-payment`, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify({decision, note}),
     });
     const data = (await res.json().catch(() => ({}))) as {order?: Order; error?: string};
@@ -1735,11 +1772,12 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     orderId,
     customerTelegram,
   ) => {
+    if (!ownerAuthenticatedRef.current) return;
     const token = ownerBearerTokenRef.current;
-    if (!token) return;
     const res = await fetch(`/api/owner/orders/${encodeURIComponent(orderId)}/telegram-dispatch`, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify({customerTelegram}),
     });
     const data = (await res.json().catch(() => ({}))) as {order?: Order; error?: string};
@@ -1757,10 +1795,11 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   const markNotificationRead = async (id: string) => {
     const token = ownerBearerTokenRef.current;
     setNotifications((prev) => prev.map((n) => (n.id === id ? {...n, read: true} : n)));
-    if (!token) return;
+    if (!ownerAuthenticatedRef.current) return;
     await fetch(`/api/owner/notifications/${encodeURIComponent(id)}/read`, {
       method: 'POST',
-      headers: {Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token),
     }).catch(() => {});
   };
 
@@ -1770,11 +1809,12 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     receiptPreview,
     note = '',
   ) => {
+    if (!ownerAuthenticatedRef.current) return {ok: false, error: 'Owner authentication required.'};
     const token = ownerBearerTokenRef.current;
-    if (!token) return {ok: false, error: 'Owner authentication required.'};
     const res = await fetch('/api/owner/subscription-payments', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify({planId, receiptPreview, note}),
     });
     const data = (await res.json().catch(() => ({}))) as {
@@ -1810,11 +1850,12 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   };
 
   const addSupportTicket = async (_shopId: string, subject: string, message: string) => {
+    if (!ownerAuthenticatedRef.current) return;
     const token = ownerBearerTokenRef.current;
-    if (!token) return;
     const res = await fetch('/api/owner/tickets', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify({subject, message}),
     });
     const data = (await res.json().catch(() => ({}))) as {ticket?: SupportTicket; error?: string};
@@ -1846,33 +1887,71 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     try {
       const token = adminBearerTokenRef.current;
       const res = await fetch('/api/admin/bootstrap/status', {
-        headers: token ? {Authorization: `Bearer ${token}`} : undefined,
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(token),
       });
       if (!res.ok) return null;
       const status = (await res.json()) as AdminBootstrapStatus;
       setAdminBootstrapStatus(status);
       if (status.claimedBy) setAdminActorName(status.claimedBy);
-      if (!status.verified && token) {
+      if (!status.verified && adminAuthenticatedRef.current) {
+        adminAuthenticatedRef.current = false;
+        setAdminAuthenticated(false);
         adminBearerTokenRef.current = null;
-        setAdminBearerToken(null);
         setAdminSessionExpiresAt(null);
       }
       return status;
     } catch {
       return null;
     }
-  }, []);
+  }, [buildAuthHeaders]);
+
+  // Restore saved HttpOnly cookie sessions on initial page load / refresh
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const res = await fetch('/api/auth/session', {
+          cache: 'no-store',
+          credentials: 'same-origin',
+        });
+        if (!res.ok || !active) return;
+        const data = (await res.json()) as {
+          owner?: {authenticated?: boolean};
+          admin?: {authenticated?: boolean; expiresAt?: string; actorName?: string};
+        };
+        if (!active) return;
+        if (data.owner?.authenticated && !ownerAuthenticatedRef.current) {
+          await hydrateOwnerWorkspace(ownerBearerTokenRef.current);
+        }
+        if (data.admin?.authenticated && !adminAuthenticatedRef.current) {
+          adminAuthenticatedRef.current = true;
+          setAdminAuthenticated(true);
+          if (data.admin.expiresAt) setAdminSessionExpiresAt(data.admin.expiresAt);
+          if (data.admin.actorName) setAdminActorName(data.admin.actorName);
+          await Promise.all([
+            refreshAdminBootstrapStatus(),
+            hydrateAdminConsole(adminBearerTokenRef.current),
+          ]);
+        }
+      } catch {
+        // Ignore when offline or backend unavailable
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [hydrateOwnerWorkspace, hydrateAdminConsole, refreshAdminBootstrapStatus]);
 
   const recordAdminAudit: AppContextValue['recordAdminAudit'] = useCallback(async (entry) => {
+    if (!adminAuthenticatedRef.current) return;
     const token = adminBearerTokenRef.current;
-    if (!token) return;
     try {
       const res = await fetch('/api/admin/audit-logs', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(token, true),
         body: JSON.stringify(entry),
       });
       if (res.ok) {
@@ -1884,14 +1963,15 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     } catch {
       // Ignore transient network error
     }
-  }, []);
+  }, [buildAuthHeaders]);
 
   const claimAdminBootstrap: AppContextValue['claimAdminBootstrap'] = async (passcode, actorName) => {
     const resolvedActor = actorName?.trim() || 'Super Admin';
     try {
       const res = await fetch('/api/admin/bootstrap/claim', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        credentials: 'same-origin',
+        headers: {'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'},
         body: JSON.stringify({passcode, actorName: resolvedActor}),
       });
       const data = (await res.json()) as {
@@ -1904,8 +1984,9 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       if (!res.ok || !data.token) {
         return {ok: false, error: data.error || 'Failed to claim Super Admin credentials.'};
       }
+      adminAuthenticatedRef.current = true;
+      setAdminAuthenticated(true);
       adminBearerTokenRef.current = data.token;
-      setAdminBearerToken(data.token);
       setAdminSessionExpiresAt(data.expiresAt || null);
       setAdminActorName(resolvedActor);
       await Promise.all([refreshAdminBootstrapStatus(), hydrateAdminConsole(data.token)]);
@@ -1921,7 +2002,8 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     try {
       const res = await fetch('/api/admin/auth/verify', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        credentials: 'same-origin',
+        headers: {'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'},
         body: JSON.stringify({passcode, actorName: adminActorName}),
       });
       const data = (await res.json()) as {
@@ -1935,8 +2017,9 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         if (data.auditEntry) mergeAdminAuditLogs([data.auditEntry]);
         return {ok: false, error: data.error || 'Invalid Super Admin bootstrap credentials.'};
       }
+      adminAuthenticatedRef.current = true;
+      setAdminAuthenticated(true);
       adminBearerTokenRef.current = data.token;
-      setAdminBearerToken(data.token);
       setAdminSessionExpiresAt(data.expiresAt || null);
       await Promise.all([refreshAdminBootstrapStatus(), hydrateAdminConsole(data.token)]);
       if (data.auditEntry) mergeAdminAuditLogs([data.auditEntry]);
@@ -1949,14 +2032,14 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
 
   const lockAdminConsole = async (returnToHub = true) => {
     const token = adminBearerTokenRef.current;
-    if (token) {
-      await fetch('/api/admin/auth/logout', {
-        method: 'POST',
-        headers: {Authorization: `Bearer ${token}`},
-      }).catch(() => {});
-    }
+    await fetch('/api/admin/auth/logout', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token),
+    }).catch(() => {});
+    adminAuthenticatedRef.current = false;
+    setAdminAuthenticated(false);
     adminBearerTokenRef.current = null;
-    setAdminBearerToken(null);
     setAdminSessionExpiresAt(null);
     setProfiles([]);
     setAdminLogs([]);
@@ -1965,17 +2048,21 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     setSubscriptions([]);
     await Promise.all([refreshAdminBootstrapStatus(), refreshPublicBootstrap()]);
     if (returnToHub) {
+      if (window.location.hash === '#/admin') {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
       setWorkspace('hub');
     }
     pushToast('info', 'Super Admin session locked.');
   };
 
   const updateShopAdmin: AppContextValue['updateShopAdmin'] = async (shopId, patch) => {
+    if (!adminAuthenticatedRef.current) return {ok: false, error: 'Super Admin verification required.'};
     const token = adminBearerTokenRef.current;
-    if (!token) return {ok: false, error: 'Super Admin verification required.'};
     const res = await fetch(`/api/admin/shops/${encodeURIComponent(shopId)}`, {
       method: 'PATCH',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify(patch),
     });
     const data = (await res.json().catch(() => ({}))) as {
@@ -1993,14 +2080,15 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   };
 
   const toggleShopStatusAdmin = async (shopId: string, status: Shop['status']) => {
-    const token = adminBearerTokenRef.current;
-    if (!token) {
+    if (!adminAuthenticatedRef.current) {
       pushToast('error', 'Super Admin verification required.');
       return;
     }
+    const token = adminBearerTokenRef.current;
     const res = await fetch(`/api/admin/shops/${encodeURIComponent(shopId)}/status`, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify({status}),
     });
     const data = (await res.json().catch(() => ({}))) as {
@@ -2018,11 +2106,12 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   };
 
   const savePlanAdmin: AppContextValue['savePlanAdmin'] = async (planId, patch) => {
+    if (!adminAuthenticatedRef.current) return {ok: false, error: 'Super Admin verification required.'};
     const token = adminBearerTokenRef.current;
-    if (!token) return {ok: false, error: 'Super Admin verification required.'};
     const res = await fetch(`/api/admin/plans/${encodeURIComponent(planId)}`, {
       method: 'PATCH',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify(patch),
     });
     const data = (await res.json().catch(() => ({}))) as {
@@ -2044,14 +2133,15 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     decision: 'Paid' | 'Rejected',
     note = '',
   ) => {
-    const token = adminBearerTokenRef.current;
-    if (!token) {
+    if (!adminAuthenticatedRef.current) {
       pushToast('error', 'Super Admin verification required.');
       return;
     }
+    const token = adminBearerTokenRef.current;
     const res = await fetch(`/api/admin/platform-payments/${encodeURIComponent(paymentId)}/review`, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify({decision, note}),
     });
     const data = (await res.json().catch(() => ({}))) as {
@@ -2082,14 +2172,15 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     action,
     planId,
   ) => {
-    const token = adminBearerTokenRef.current;
-    if (!token) {
+    if (!adminAuthenticatedRef.current) {
       pushToast('error', 'Super Admin verification required.');
       return;
     }
+    const token = adminBearerTokenRef.current;
     const res = await fetch(`/api/admin/subscriptions/${encodeURIComponent(shopId)}/manage`, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify({action, planId}),
     });
     const data = (await res.json().catch(() => ({}))) as {
@@ -2114,14 +2205,15 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   };
 
   const resolveTicketAdmin = async (ticketId: string, reply: string) => {
-    const token = adminBearerTokenRef.current;
-    if (!token) {
+    if (!adminAuthenticatedRef.current) {
       pushToast('error', 'Super Admin verification required.');
       return;
     }
+    const token = adminBearerTokenRef.current;
     const res = await fetch(`/api/admin/tickets/${encodeURIComponent(ticketId)}/resolve`, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify({reply}),
     });
     const data = (await res.json().catch(() => ({}))) as {
@@ -2139,11 +2231,12 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   };
 
   const saveSystemSettingsAdmin: AppContextValue['saveSystemSettingsAdmin'] = async (patch) => {
+    if (!adminAuthenticatedRef.current) return {ok: false, error: 'Super Admin verification required.'};
     const token = adminBearerTokenRef.current;
-    if (!token) return {ok: false, error: 'Super Admin verification required.'};
     const res = await fetch('/api/admin/settings', {
       method: 'PATCH',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, true),
       body: JSON.stringify(patch),
     });
     const data = (await res.json().catch(() => ({}))) as {
@@ -2181,7 +2274,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         refreshPublicBootstrap,
         systemSettings,
         currentProfile,
-        ownerVerified: Boolean(ownerBearerToken && ownerProfile && ownerShopId),
+        ownerVerified: Boolean(ownerAuthenticated && ownerProfile && ownerShopId),
         ownerRecoveryCode,
         clearOwnerRecoveryCode: () => setOwnerRecoveryCode(null),
         loginShopOwner,
@@ -2247,7 +2340,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         submitSubscriptionPayment,
         addSupportTicket,
         markNotificationRead,
-        adminVerified: Boolean(adminBearerToken),
+        adminVerified: Boolean(adminAuthenticated),
         adminSessionExpiresAt,
         adminBootstrapStatus,
         refreshAdminBootstrapStatus,

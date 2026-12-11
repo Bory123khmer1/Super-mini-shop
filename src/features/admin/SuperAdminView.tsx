@@ -29,15 +29,11 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import {
-  AreaLineChart,
-  RadialRingGauge,
-} from '../../components/common/SoftUIWidgets';
 import {LanguageToggle, StatusLabel} from '../../components/common/UIPrimitives';
 import {useTranslation} from '../../i18n';
 import {readValidatedImageFile, sanitizeSafeImageSrc} from '../../lib/sanitize';
 import {useApp} from '../../stores/AppContext';
-import type {AdminLog, Currency, Shop, ShopTypeSlug} from '../../types';
+import type {AdminLog, Currency, PlatformPayment, Shop, ShopTypeSlug} from '../../types';
 
 type AdminTab =
   | 'overview'
@@ -53,8 +49,34 @@ type AdminTab =
   | 'systemSettings'
   | 'adminLogs';
 
+function escapeCsvCell(value: string | number | undefined | null): string {
+  const str = String(value ?? '');
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function triggerCsvDownload(filename: string, headers: string[], rows: Array<Array<string | number | undefined | null>>): void {
+  const lines = [
+    headers.map(escapeCsvCell).join(','),
+    ...rows.map((r) => r.map(escapeCsvCell).join(',')),
+  ];
+  const blob = new Blob(['\uFEFF' + lines.join('\n')], {type: 'text/csv;charset=utf-8;'});
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
 export const SuperAdminView: React.FC = () => {
-  const {t, pick, formatDate} = useTranslation();
+  const {locale, t, pick, formatDate} = useTranslation();
+  const bi = (km: string, en: string) => (locale === 'km' ? km : en);
+
   const {
     currentProfile,
     setWorkspace,
@@ -113,7 +135,8 @@ export const SuperAdminView: React.FC = () => {
     systemSettings.platformQrImageUrl || '',
   );
   const [savingAction, setSavingAction] = useState<string | null>(null);
-  const [previewReceiptUrl, setPreviewReceiptUrl] = useState<string | null>(null);
+  const [inspectingPayment, setInspectingPayment] = useState<PlatformPayment | null>(null);
+  const [reviewNote, setReviewNote] = useState('');
   const [editingShop, setEditingShop] = useState<Shop | null>(null);
   const [editForm, setEditForm] = useState({
     nameKm: '',
@@ -153,6 +176,7 @@ export const SuperAdminView: React.FC = () => {
   // Audit log filter state
   const [auditSeverityFilter, setAuditSeverityFilter] = useState<'all' | 'info' | 'warning' | 'critical'>('all');
   const [auditSearch, setAuditSearch] = useState('');
+  const [auditShowLimit, setAuditShowLimit] = useState(50);
 
   useEffect(() => {
     setBotUsername(systemSettings.botUsername);
@@ -177,6 +201,23 @@ export const SuperAdminView: React.FC = () => {
       active = false;
     };
   }, [refreshAdminBootstrapStatus]);
+
+  // Escape key closes active modal or mobile drawer
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (inspectingPayment) {
+        setInspectingPayment(null);
+        setReviewNote('');
+      } else if (editingShop) {
+        setEditingShop(null);
+      } else if (mobileNavOpen) {
+        setMobileNavOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [inspectingPayment, editingShop, mobileNavOpen]);
 
   const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
@@ -264,6 +305,42 @@ export const SuperAdminView: React.FC = () => {
     });
   }, [adminLogs, auditSeverityFilter, auditSearch]);
 
+  // Real chart points derived from actual platformPayments records
+  const revenueChartSeries = useMemo(() => {
+    const paid = [...platformPayments]
+      .filter((p) => p.status === 'Paid')
+      .sort((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt));
+
+    if (paid.length === 0) {
+      return [
+        {label: 'T-3', value: 0},
+        {label: 'T-2', value: 0},
+        {label: 'T-1', value: 0},
+        {label: bi('បច្ចុប្បន្ន', 'Now'), value: 0},
+      ];
+    }
+
+    const byDay = new Map<string, number>();
+    for (const item of paid) {
+      const d = new Date(item.submittedAt);
+      const label = Number.isNaN(d.getTime())
+        ? item.submittedAt.slice(0, 10)
+        : d.toLocaleDateString(locale === 'km' ? 'km-KH' : 'en-US', {month: 'short', day: 'numeric'});
+      byDay.set(label, (byDay.get(label) || 0) + item.amount);
+    }
+
+    let running = 0;
+    const entries = Array.from(byDay.entries()).map(([label, amount]) => {
+      running += amount;
+      return {label, value: Math.round(running * 100) / 100};
+    });
+
+    if (entries.length === 1) {
+      return [{label: bi('ចាប់ផ្តើម', 'Start'), value: 0}, entries[0]];
+    }
+    return entries.slice(-8);
+  }, [platformPayments, locale]);
+
   const openEditShop = (s: Shop) => {
     setEditingShop(s);
     setEditForm({
@@ -280,6 +357,25 @@ export const SuperAdminView: React.FC = () => {
       adminOrderLink: s.adminOrderLink || '',
       address: s.address,
     });
+  };
+
+  const openPaymentModal = (pp: PlatformPayment) => {
+    setInspectingPayment(pp);
+    setReviewNote(pp.note || '');
+  };
+
+  const handleReviewPaymentAction = async (
+    paymentId: string,
+    decision: 'Paid' | 'Rejected',
+    note = '',
+  ) => {
+    setSavingAction(`pay-${paymentId}`);
+    await reviewPlatformPayment(paymentId, decision, note.trim());
+    setSavingAction(null);
+    if (inspectingPayment?.id === paymentId) {
+      setInspectingPayment(null);
+      setReviewNote('');
+    }
   };
 
   const handleBootstrapSubmit = async (e: React.FormEvent) => {
@@ -350,7 +446,45 @@ export const SuperAdminView: React.FC = () => {
       details: `Exported ${filteredAuditLogs.length} immutable audit log entries as JSON`,
       severity: 'info',
     });
-    pushToast('success', 'Audit logs exported as JSON.');
+    pushToast('success', bi('បាននាំចេញកំណត់ហេតុ Admin ជា JSON រួចរាល់។', 'Audit logs exported as JSON.'));
+  };
+
+  const handleExportShopsCsv = () => {
+    triggerCsvDownload(
+      `shops-${new Date().toISOString().slice(0, 10)}.csv`,
+      ['ID', 'Name (EN)', 'Name (KM)', 'Slug', 'Type', 'Currency', 'Exchange Rate', 'Status', 'Phone', 'Telegram'],
+      filteredShops.map((s) => [
+        s.id,
+        s.name.en,
+        s.name.km,
+        s.slug,
+        s.shopTypeSlug,
+        s.currency,
+        s.exchangeRate,
+        s.disabledReason === 'subscription_expired' ? 'expired' : s.status,
+        s.phone,
+        s.telegramHandle,
+      ]),
+    );
+    pushToast('success', bi('បានទាញយកបញ្ជីហាងជា CSV។', 'Shops list exported as CSV.'));
+  };
+
+  const handleExportPaymentsCsv = () => {
+    triggerCsvDownload(
+      `platform-payments-${new Date().toISOString().slice(0, 10)}.csv`,
+      ['ID', 'Shop', 'Plan', 'Amount (USD)', 'Status', 'Submitted At', 'Reviewed By', 'Note'],
+      filteredPayments.map((pp) => [
+        pp.id,
+        pp.shopName,
+        pp.planName,
+        pp.amount.toFixed(2),
+        pp.status,
+        pp.submittedAt,
+        pp.reviewedBy || '',
+        pp.note || '',
+      ]),
+    );
+    pushToast('success', bi('បានទាញយកប្រវត្តិទូទាត់ជា CSV។', 'Platform payments exported as CSV.'));
   };
 
   if (!adminVerified) {
@@ -372,7 +506,7 @@ export const SuperAdminView: React.FC = () => {
                 window.location.hash = '';
                 setWorkspace('hub');
               }}
-              className="text-sm font-semibold text-[#6c7496] hover:text-[#544ee8] transition-colors whitespace-nowrap shrink-0"
+              className="text-sm font-semibold text-[#6c7496] hover:text-[#544ee8] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               ← {t('nav.hub')}
             </button>
@@ -397,19 +531,22 @@ export const SuperAdminView: React.FC = () => {
                   <KeyRound className="h-5 w-5" />
                 </div>
                 <h2 className="text-xl font-bold tracking-tight text-white">
-                  Platform Governance Console
+                  {bi('ផ្ទាំងគ្រប់គ្រងប្រព័ន្ធកណ្តាល', 'Platform Governance Console')}
                 </h2>
                 <p className="text-sm text-indigo-100/80 leading-relaxed">
-                  Verify server bootstrap credentials to manage tenant storefronts, subscription approvals, KHQR billing settings, and audit records.
+                  {bi(
+                    'ផ្ទៀងផ្ទាត់លេខសម្ងាត់ម៉ាស៊ីនមេដើម្បីគ្រប់គ្រងហាង អនុម័តការបង់ប្រាក់ KHQR ការកំណត់ Telegram និងកំណត់ហេតុសវនកម្ម។',
+                    'Verify server bootstrap credentials to manage tenant storefronts, subscription approvals, KHQR billing settings, and audit records.',
+                  )}
                 </p>
               </div>
               <div className="border-t border-white/10 pt-5 space-y-2.5 text-xs text-indigo-100/80">
                 <div className="flex items-center justify-between">
-                  <span>Registered Shops</span>
+                  <span>{bi('ហាងបានចុះឈ្មោះ', 'Registered Shops')}</span>
                   <span className="font-mono font-semibold tabular-nums text-white">{shops.length}</span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span>Verification Mode</span>
+                  <span>{bi('របៀបផ្ទៀងផ្ទាត់', 'Verification Mode')}</span>
                   <span className="font-semibold text-white">{adminBootstrapStatus?.mode || 'bootstrap'}</span>
                 </div>
               </div>
@@ -419,12 +556,20 @@ export const SuperAdminView: React.FC = () => {
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <h1 id="bootstrap-modal-title" className="text-xl font-bold text-[#1e2547]">
-                    {isInitialClaim ? 'First-Run Super Admin Setup' : 'Super Admin Verification'}
+                    {isInitialClaim
+                      ? bi('ដំឡើងគណនី Super Admin ដំបូង', 'First-Run Super Admin Setup')
+                      : bi('ផ្ទៀងផ្ទាត់ Super Admin', 'Super Admin Verification')}
                   </h1>
                   <p className="mt-1 text-xs text-[#6c7496]">
                     {isInitialClaim
-                      ? 'Claim one-time server bootstrap credentials to unlock platform governance.'
-                      : 'Enter your server bootstrap passcode to unlock the desktop admin console.'}
+                      ? bi(
+                          'កំណត់លេខសម្ងាត់bootstrap តែម្តងដើម្បីដោះសោផ្ទាំងគ្រប់គ្រងប្រព័ន្ធ។',
+                          'Claim one-time server bootstrap credentials to unlock platform governance.',
+                        )
+                      : bi(
+                          'បញ្ចូលលេខសម្ងាត់ bootstrap ដើម្បីចូលផ្ទាំង Super Admin សម្រាប់កុំព្យូទ័រ។',
+                          'Enter your server bootstrap passcode to unlock the desktop admin console.',
+                        )}
                   </p>
                 </div>
                 <button
@@ -434,7 +579,7 @@ export const SuperAdminView: React.FC = () => {
                     setWorkspace('hub');
                   }}
                   aria-label="Return to Hub"
-                  className="rounded-lg border border-[#e3e7f8] p-2 text-[#6c7496] hover:bg-[#f4f6fc] hover:text-[#1e2547]"
+                  className="rounded-lg border border-[#e3e7f8] p-2 text-[#6c7496] hover:bg-[#f4f6fc] hover:text-[#1e2547] cursor-pointer"
                 >
                   <X className="h-4 w-4" />
                 </button>
@@ -442,12 +587,12 @@ export const SuperAdminView: React.FC = () => {
 
               {statusLoading ? (
                 <div className="rounded-xl border border-[#e3e7f8] bg-[#f8f9fd] p-4 text-xs font-medium text-[#6c7496]">
-                  Checking server bootstrap credential state...
+                  {bi('កំពុងពិនិត្យស្ថានភាពម៉ាស៊ីនមេ...', 'Checking server bootstrap credential state...')}
                 </div>
               ) : (
                 <form onSubmit={handleBootstrapSubmit} className="space-y-4 text-xs">
                   <div className="flex items-center justify-between rounded-xl border border-[#e3e7f8] bg-[#f8f9fd] px-4 py-2.5">
-                    <span className="font-semibold text-[#4b5378]">Verification Mode</span>
+                    <span className="font-semibold text-[#4b5378]">{bi('របៀបផ្ទៀងផ្ទាត់', 'Verification Mode')}</span>
                     <span className="font-mono font-semibold text-[#544ee8]">{modeLabel}</span>
                   </div>
 
@@ -473,7 +618,9 @@ export const SuperAdminView: React.FC = () => {
 
                   <div>
                     <label className="block font-semibold text-[#4b5378]">
-                      {isInitialClaim ? 'Create Bootstrap Passcode' : 'Bootstrap Passcode'}
+                      {isInitialClaim
+                        ? bi('បង្កើតលេខសម្ងាត់ Bootstrap', 'Create Bootstrap Passcode')
+                        : bi('លេខសម្ងាត់ Bootstrap', 'Bootstrap Passcode')}
                     </label>
                     <div className="relative mt-1.5">
                       <input
@@ -492,7 +639,7 @@ export const SuperAdminView: React.FC = () => {
                         type="button"
                         onClick={() => setShowPasscode((v) => !v)}
                         aria-label={showPasscode ? 'Hide passcode' : 'Show passcode'}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#7880a0] hover:text-[#544ee8]"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#7880a0] hover:text-[#544ee8] cursor-pointer"
                       >
                         {showPasscode ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                       </button>
@@ -530,20 +677,20 @@ export const SuperAdminView: React.FC = () => {
                         window.location.hash = '';
                         setWorkspace('hub');
                       }}
-                      className="rounded-lg border border-[#dce1f5] bg-white px-4 py-2.5 text-xs font-semibold text-[#4b5378] hover:bg-[#f4f6fc] whitespace-nowrap shrink-0"
+                      className="rounded-lg border border-[#dce1f5] bg-white px-4 py-2.5 text-xs font-semibold text-[#4b5378] hover:bg-[#f4f6fc] whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      Return to Hub
+                      {bi('ត្រឡប់ទៅមជ្ឈមណ្ឌល', 'Return to Hub')}
                     </button>
                     <button
                       type="submit"
                       disabled={authSubmitting}
-                      className="soft-btn-primary flex-1 rounded-lg px-5 py-2.5 text-xs font-bold disabled:opacity-50 whitespace-nowrap"
+                      className="soft-btn-primary flex-1 rounded-lg px-5 py-2.5 text-xs font-bold disabled:opacity-50 whitespace-nowrap cursor-pointer"
                     >
                       {authSubmitting
-                        ? 'Verifying...'
+                        ? bi('កំពុងផ្ទៀងផ្ទាត់...', 'Verifying...')
                         : isInitialClaim
-                          ? 'Claim & Unlock Console'
-                          : 'Verify & Unlock Console'}
+                          ? bi('បញ្ជាក់ និងបើកផ្ទាំងគ្រប់គ្រង', 'Claim & Unlock Console')
+                          : bi('ផ្ទៀងផ្ទាត់ និងបើកផ្ទាំងគ្រប់គ្រង', 'Verify & Unlock Console')}
                     </button>
                   </div>
                 </form>
@@ -555,14 +702,41 @@ export const SuperAdminView: React.FC = () => {
     );
   }
 
-  const platformRevenue = platformPayments
-    .filter((p) => p.status === 'Paid')
-    .reduce((s, p) => s + p.amount, 0);
+  const paidPayments = platformPayments.filter((p) => p.status === 'Paid');
+  const rejectedPayments = platformPayments.filter((p) => p.status === 'Rejected');
+  const platformRevenue = paidPayments.reduce((s, p) => s + p.amount, 0);
   const pendingPayments = platformPayments.filter((p) => p.status === 'Pending Verification');
+  const pendingRevenue = pendingPayments.reduce((s, p) => s + p.amount, 0);
   const openTickets = tickets.filter((tkt) => tkt.status !== 'resolved');
   const activeShopsCount = shops.filter((s) => s.status === 'active').length;
+  const expiredClosedShopsCount = shops.filter((s) => s.disabledReason === 'subscription_expired').length;
   const suspendedShopsCount = shops.filter((s) => s.status === 'suspended').length;
   const activeRatio = shops.length ? Math.round((activeShopsCount / shops.length) * 100) : 100;
+
+  // Chart SVG calculations (zero nested soft-card, clean inline SVG)
+  const chartW = 540;
+  const chartH = 190;
+  const chartMax = Math.max(...revenueChartSeries.map((p) => p.value), 10);
+  const chartCoords = revenueChartSeries.map((p, idx) => ({
+    x: 28 + (idx / Math.max(revenueChartSeries.length - 1, 1)) * (chartW - 56),
+    y: 22 + (1 - p.value / chartMax) * (chartH - 52),
+    ...p,
+  }));
+  const chartLinePath = chartCoords.reduce((acc, pt, i, arr) => {
+    if (i === 0) return `M ${pt.x} ${pt.y}`;
+    const prev = arr[i - 1];
+    const cx = (prev.x + pt.x) / 2;
+    return `${acc} C ${cx} ${prev.y}, ${cx} ${pt.y}, ${pt.x} ${pt.y}`;
+  }, '');
+  const chartAreaPath =
+    chartCoords.length > 0
+      ? `${chartLinePath} L ${chartCoords[chartCoords.length - 1].x} ${chartH - 22} L ${chartCoords[0].x} ${chartH - 22} Z`
+      : '';
+
+  // Ring gauge calculations (single-elevation inline SVG)
+  const ringR = 44;
+  const ringC = 2 * Math.PI * ringR;
+  const ringOffset = ringC - (activeRatio / 100) * ringC;
 
   const navGroups: {
     groupLabel: string;
@@ -575,14 +749,14 @@ export const SuperAdminView: React.FC = () => {
     }[];
   }[] = [
     {
-      groupLabel: 'Platform',
+      groupLabel: bi('វេទិកា', 'Platform'),
       items: [
         {id: 'overview', label: t('adminNav.overview'), icon: LayoutDashboard},
         {id: 'reports', label: t('adminNav.reports'), icon: BarChart3},
       ],
     },
     {
-      groupLabel: 'Tenants & Catalog',
+      groupLabel: bi('ហាង និងគណនី', 'Tenants & Catalog'),
       items: [
         {id: 'shops', label: t('adminNav.shops'), icon: Store, count: shops.length},
         {id: 'users', label: t('adminNav.users'), icon: Users, count: profiles.length},
@@ -590,7 +764,7 @@ export const SuperAdminView: React.FC = () => {
       ],
     },
     {
-      groupLabel: 'Billing & Subscriptions',
+      groupLabel: bi('ការទូទាត់ និងកញ្ចប់សេវា', 'Billing & Subscriptions'),
       items: [
         {
           id: 'platformPayments',
@@ -604,7 +778,7 @@ export const SuperAdminView: React.FC = () => {
       ],
     },
     {
-      groupLabel: 'Configuration & Audit',
+      groupLabel: bi('ការកំណត់ និងសវនកម្ម', 'Configuration & Audit'),
       items: [
         {id: 'systemSettings', label: t('adminNav.systemSettings'), icon: Settings},
         {id: 'telegramSettings', label: t('adminNav.telegramSettings'), icon: Bot},
@@ -656,12 +830,12 @@ export const SuperAdminView: React.FC = () => {
           <button
             type="button"
             onClick={() => setActiveTab('overview')}
-            className="text-left text-sm font-extrabold tracking-tight text-[#1e2547] hover:text-[#544ee8] transition-colors whitespace-nowrap"
+            className="text-left text-sm font-extrabold tracking-tight text-[#1e2547] hover:text-[#544ee8] transition-colors whitespace-nowrap cursor-pointer"
           >
             SUPER MINI SHOP
           </button>
           <span className="text-[11px] font-medium text-[#7880a0] whitespace-nowrap">
-            Super Admin Console
+            {bi('ផ្ទាំងគ្រប់គ្រង Super Admin', 'Super Admin Console')}
           </span>
         </div>
 
@@ -680,7 +854,7 @@ export const SuperAdminView: React.FC = () => {
                       key={item.id}
                       type="button"
                       onClick={() => setActiveTab(item.id)}
-                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#544ee8]/30 ${
                         active
                           ? 'bg-[#eef0ff] text-[#544ee8]'
                           : 'text-[#4b5378] hover:bg-[#f4f6fc] hover:text-[#1e2547]'
@@ -713,9 +887,9 @@ export const SuperAdminView: React.FC = () => {
               {currentProfile?.firstName || 'Super Admin'}
             </div>
             <div className="mt-0.5 text-[11px] text-[#7880a0] tabular-nums">
-              Verified session
+              {bi('បានផ្ទៀងផ្ទាត់', 'Verified session')}
               {adminSessionExpiresAt
-                ? ` · until ${new Date(adminSessionExpiresAt).toLocaleTimeString([], {
+                ? ` · ${bi('ដល់ម៉ោង', 'until')} ${new Date(adminSessionExpiresAt).toLocaleTimeString([], {
                     hour: '2-digit',
                     minute: '2-digit',
                   })}`
@@ -728,7 +902,7 @@ export const SuperAdminView: React.FC = () => {
               window.location.hash = '';
               setWorkspace('hub');
             }}
-            className="w-full rounded-lg border border-[#dce1f5] bg-white px-3 py-2 text-xs font-semibold text-[#4b5378] hover:bg-[#eef0ff] hover:text-[#544ee8] transition-colors text-left"
+            className="w-full rounded-lg border border-[#dce1f5] bg-white px-3 py-2 text-xs font-semibold text-[#4b5378] hover:bg-[#eef0ff] hover:text-[#544ee8] transition-colors text-left cursor-pointer"
           >
             ← {t('nav.hub')}
           </button>
@@ -827,9 +1001,9 @@ export const SuperAdminView: React.FC = () => {
             <button
               type="button"
               onClick={() => void lockAdminConsole(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#dce1f5] bg-white px-4 py-2 text-xs font-semibold text-[#1e2547] hover:bg-[#f4f6fc] hover:text-[#544ee8] transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#dce1f5] bg-white px-4 py-2 text-xs font-semibold text-[#1e2547] hover:bg-[#f4f6fc] hover:text-[#544ee8] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Lock className="h-3.5 w-3.5" /> Lock Session
+              <Lock className="h-3.5 w-3.5" /> {bi('ចាក់សោសម័យ', 'Lock Session')}
             </button>
           </div>
         </header>
@@ -839,13 +1013,17 @@ export const SuperAdminView: React.FC = () => {
             <div className="space-y-6">
               {/* 4-Column Desktop KPI Strip */}
               <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-                <div className="rounded-xl border border-[#e3e7f8] bg-white p-5">
-                  <div className="text-xs font-medium text-[#7880a0]">Platform Revenue</div>
-                  <div className="mt-2 text-2xl font-bold tabular-nums text-[#1e2547]">
-                    ${platformRevenue.toFixed(2)}
+                <div className="rounded-xl border border-[#e3e7f8] bg-white p-5 flex flex-col justify-between">
+                  <div>
+                    <div className="text-xs font-medium text-[#7880a0]">
+                      {bi('ចំណូលវេទិកាសរុប', 'Platform Revenue')}
+                    </div>
+                    <div className="mt-2 text-2xl font-bold tabular-nums text-[#1e2547]">
+                      ${platformRevenue.toFixed(2)}
+                    </div>
                   </div>
-                  <div className="mt-2 flex items-center gap-2 text-xs text-[#7880a0] tabular-nums">
-                    <span>{platformPayments.filter((p) => p.status === 'Paid').length} paid invoices</span>
+                  <div className="mt-3 flex items-center gap-2 text-xs text-[#7880a0] tabular-nums">
+                    <span>{paidPayments.length} {bi('វិក្កយបត្របានទូទាត់', 'paid invoices')}</span>
                     <span aria-hidden="true">·</span>
                     <span>USD</span>
                   </div>
@@ -853,117 +1031,232 @@ export const SuperAdminView: React.FC = () => {
 
                 <div className="rounded-xl border border-[#e3e7f8] bg-white p-5 flex flex-col justify-between">
                   <div>
-                    <div className="text-xs font-medium text-[#7880a0]">Tenant Storefronts</div>
+                    <div className="text-xs font-medium text-[#7880a0]">
+                      {bi('ហាងសរុប / កំពុងដំណើរការ', 'Tenant Storefronts')}
+                    </div>
                     <div className="mt-2 text-2xl font-bold tabular-nums text-[#1e2547]">
                       {activeShopsCount} <span className="text-base font-medium text-[#7880a0]">/ {shops.length}</span>
                     </div>
                   </div>
-                  <div className="mt-2 flex items-center justify-between text-xs">
+                  <div className="mt-3 flex items-center justify-between text-xs">
                     <span className="text-[#7880a0] tabular-nums">
-                      {suspendedShopsCount} suspended
+                      {suspendedShopsCount + expiredClosedShopsCount} {bi('បានផ្អាក ឬបិទ', 'inactive')}
                     </span>
                     <button
                       type="button"
                       onClick={() => setActiveTab('shops')}
-                      className="font-semibold text-[#544ee8] hover:underline whitespace-nowrap shrink-0"
+                      className="font-semibold text-[#544ee8] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      Manage Shops →
+                      {bi('គ្រប់គ្រងហាង →', 'Manage Shops →')}
                     </button>
                   </div>
                 </div>
 
                 <div className="rounded-xl border border-[#e3e7f8] bg-white p-5 flex flex-col justify-between">
                   <div>
-                    <div className="text-xs font-medium text-[#7880a0]">Pending Payment Receipts</div>
+                    <div className="text-xs font-medium text-[#7880a0]">
+                      {bi('វិក្កយបត្ររង់ចាំត្រួតពិនិត្យ', 'Pending Payment Receipts')}
+                    </div>
                     <div className="mt-2 text-2xl font-bold tabular-nums text-[#1e2547]">
                       {pendingPayments.length}
                     </div>
                   </div>
-                  <div className="mt-2 flex items-center justify-between text-xs">
-                    <span className={pendingPayments.length > 0 ? 'font-semibold text-amber-700' : 'text-[#7880a0]'}>
-                      {pendingPayments.length > 0 ? 'Requires verification' : 'Queue clear'}
+                  <div className="mt-3 flex items-center justify-between text-xs">
+                    <span className={`tabular-nums ${pendingPayments.length > 0 ? 'font-semibold text-amber-700' : 'text-[#7880a0]'}`}>
+                      {pendingPayments.length > 0
+                        ? `$${pendingRevenue.toFixed(2)} ${bi('រង់ចាំអនុម័ត', 'pending')}`
+                        : bi('គ្មានវិក្កយបត្ររង់ចាំ', 'Queue clear')}
                     </span>
                     <button
                       type="button"
                       onClick={() => setActiveTab('platformPayments')}
-                      className="font-semibold text-[#544ee8] hover:underline whitespace-nowrap shrink-0"
+                      className="font-semibold text-[#544ee8] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      Review →
+                      {bi('ត្រួតពិនិត្យ →', 'Review →')}
                     </button>
                   </div>
                 </div>
 
                 <div className="rounded-xl border border-[#e3e7f8] bg-white p-5 flex flex-col justify-between">
                   <div>
-                    <div className="text-xs font-medium text-[#7880a0]">Registered Accounts & Support</div>
+                    <div className="text-xs font-medium text-[#7880a0]">
+                      {bi('គណនីបានចុះឈ្មោះ និងជំនួយ', 'Registered Accounts & Support')}
+                    </div>
                     <div className="mt-2 text-2xl font-bold tabular-nums text-[#1e2547]">
                       {profiles.length}
                     </div>
                   </div>
-                  <div className="mt-2 flex items-center justify-between text-xs">
-                    <span className="text-[#7880a0] tabular-nums">{openTickets.length} open tickets</span>
+                  <div className="mt-3 flex items-center justify-between text-xs">
+                    <span className="text-[#7880a0] tabular-nums">
+                      {openTickets.length} {bi('សំណើកំពុងបើក', 'open tickets')}
+                    </span>
                     <button
                       type="button"
                       onClick={() => setActiveTab('tickets')}
-                      className="font-semibold text-[#544ee8] hover:underline whitespace-nowrap shrink-0"
+                      className="font-semibold text-[#544ee8] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      Tickets →
+                      {bi('សំណើជំនួយ →', 'Tickets →')}
                     </button>
                   </div>
                 </div>
               </div>
 
-              {/* Main 12-Column Analytics & Action Queue */}
+              {/* Main 12-Column Analytics & Action Queue (Single-Elevation, Zero Nested Cards) */}
               <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-stretch">
-                <div className="xl:col-span-8 flex flex-col">
-                  <div className="rounded-xl border border-[#e3e7f8] bg-white p-5 flex-1 flex flex-col justify-between">
-                    <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
-                      <div>
-                        <h2 className="text-sm font-bold text-[#1e2547]">Subscription Revenue Trend</h2>
-                        <p className="text-xs text-[#7880a0]">
-                          Platform subscription collections isolated from merchant storefront sales
-                        </p>
+                <div className="xl:col-span-8 rounded-xl border border-[#e3e7f8] bg-white p-6 flex flex-col justify-between">
+                  <div className="flex flex-wrap items-start justify-between gap-4">
+                    <div>
+                      <h2 className="text-sm font-bold text-[#1e2547]">
+                        {bi('ចំណូលប្រចាំវេទិកាសរុប', 'Cumulative Subscription Revenue')}
+                      </h2>
+                      <p className="mt-0.5 text-xs text-[#7880a0]">
+                        {bi(
+                          'គណនាដោយផ្ទាល់ពីវិក្កយបត្រគម្រោងសេវាដែលបានអនុម័ត (បំបែកដាច់ពីការលក់របស់ហាង)',
+                          'Computed from approved subscription invoices (strictly isolated from tenant storefront sales)',
+                        )}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-4">
+                      <div className="text-right tabular-nums">
+                        <div className="text-lg font-bold text-[#1e2547]">${platformRevenue.toFixed(2)}</div>
+                        <div className="text-[11px] text-[#7880a0]">
+                          {paidPayments.length} Paid · {rejectedPayments.length} Rejected
+                        </div>
                       </div>
                       <button
                         type="button"
                         onClick={() => setActiveTab('reports')}
-                        className="text-xs font-semibold text-[#544ee8] hover:underline whitespace-nowrap shrink-0"
+                        className="rounded-lg border border-[#dce1f5] px-3 py-1.5 text-xs font-semibold text-[#544ee8] hover:bg-[#eef0ff] whitespace-nowrap shrink-0 cursor-pointer"
                       >
-                        Full Report →
+                        {bi('របាយការណ៍ →', 'Full Report →')}
                       </button>
                     </div>
-                    <AreaLineChart
-                      headlineValue={`$${platformRevenue.toFixed(2)}`}
-                      points={[
-                        {label: 'W1', value: 19},
-                        {label: 'W2', value: 29},
-                        {label: 'W3', value: 24},
-                        {label: 'W4', value: 49},
-                        {label: 'W5', value: Math.max(20, Math.round(platformRevenue))},
-                      ]}
-                    />
+                  </div>
+
+                  <div className="mt-5">
+                    <svg viewBox={`0 0 ${chartW} ${chartH}`} className="w-full h-48">
+                      <defs>
+                        <linearGradient id="admin-rev-grad" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="0%" stopColor="#544ee8" stopOpacity="0.22" />
+                          <stop offset="100%" stopColor="#544ee8" stopOpacity="0.01" />
+                        </linearGradient>
+                      </defs>
+                      {[0.25, 0.5, 0.75, 1].map((ratio) => {
+                        const yPos = 22 + (1 - ratio) * (chartH - 52);
+                        return (
+                          <line
+                            key={ratio}
+                            x1={24}
+                            y1={yPos}
+                            x2={chartW - 24}
+                            y2={yPos}
+                            stroke="#eef0ff"
+                            strokeWidth="1"
+                          />
+                        );
+                      })}
+                      <path d={chartAreaPath} fill="url(#admin-rev-grad)" />
+                      <path d={chartLinePath} fill="none" stroke="#544ee8" strokeWidth="2.5" strokeLinecap="round" />
+                      {chartCoords.map((pt, i) => (
+                        <g key={i}>
+                          <circle
+                            cx={pt.x}
+                            cy={pt.y}
+                            r="4"
+                            fill="#ffffff"
+                            stroke="#544ee8"
+                            strokeWidth="2.2"
+                          />
+                          <text
+                            x={pt.x}
+                            y={chartH - 5}
+                            textAnchor="middle"
+                            fontSize="10"
+                            fill="#7880a0"
+                            fontFamily="JetBrains Mono, monospace"
+                          >
+                            {pt.label}
+                          </text>
+                        </g>
+                      ))}
+                    </svg>
+                  </div>
+
+                  <div className="mt-3 pt-4 border-t border-[#eef0ff] grid grid-cols-3 gap-4 text-xs">
+                    <div>
+                      <div className="text-[#7880a0]">{bi('វិក្កយបត្របានអនុម័ត', 'Approved Invoices')}</div>
+                      <div className="mt-1 font-bold tabular-nums text-[#1e2547]">{paidPayments.length}</div>
+                    </div>
+                    <div>
+                      <div className="text-[#7880a0]">{bi('តម្លៃកំពុងរង់ចាំ', 'Pending Amount')}</div>
+                      <div className="mt-1 font-bold tabular-nums text-amber-700">${pendingRevenue.toFixed(2)}</div>
+                    </div>
+                    <div>
+                      <div className="text-[#7880a0]">{bi('អត្រាប្តូរប្រាក់លំនាំដើម', 'Default Rate')}</div>
+                      <div className="mt-1 font-bold tabular-nums text-[#1e2547]">
+                        {systemSettings.defaultExchangeRate.toLocaleString()} ៛/$
+                      </div>
+                    </div>
                   </div>
                 </div>
 
                 <div className="xl:col-span-4 flex flex-col gap-5">
-                  <RadialRingGauge
-                    title="Tenant Health"
-                    subtitle="Active Storefronts"
-                    centerPrimary={`${activeShopsCount}/${shops.length}`}
-                    centerSecondary={`${activeRatio}% live`}
-                    percent={activeRatio}
-                  />
+                  {/* Single-Elevation Tenant Health Card */}
+                  <div className="rounded-xl border border-[#e3e7f8] bg-white p-5 flex items-center gap-5">
+                    <div className="relative h-28 w-28 shrink-0 flex items-center justify-center">
+                      <svg viewBox="0 0 120 120" className="h-full w-full">
+                        <circle cx="60" cy="60" r={ringR} fill="none" stroke="#eef0ff" strokeWidth="10" />
+                        <circle
+                          cx="60"
+                          cy="60"
+                          r={ringR}
+                          fill="none"
+                          stroke="#544ee8"
+                          strokeWidth="10"
+                          strokeLinecap="round"
+                          strokeDasharray={ringC}
+                          strokeDashoffset={ringOffset}
+                          transform="rotate(-90 60 60)"
+                        />
+                      </svg>
+                      <div className="absolute inset-0 flex flex-col items-center justify-center">
+                        <span className="text-sm font-bold tabular-nums text-[#1e2547]">{activeRatio}%</span>
+                        <span className="text-[10px] text-[#7880a0]">{bi('ដំណើរការ', 'Live')}</span>
+                      </div>
+                    </div>
+                    <div className="flex-1 min-w-0 space-y-2 text-xs">
+                      <div className="font-bold text-sm text-[#1e2547]">{bi('សុខភាពហាងទាំងអស់', 'Tenant Health')}</div>
+                      <div className="flex justify-between">
+                        <span className="text-[#4b5378]">{bi('បើកដំណើរការ', 'Active')}</span>
+                        <span className="font-bold tabular-nums text-[#544ee8]">{activeShopsCount}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-[#4b5378]">{bi('ផុតកំណត់សេវា', 'Expired')}</span>
+                        <span className="font-bold tabular-nums text-amber-700">{expiredClosedShopsCount}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-[#4b5378]">{bi('បានផ្អាក', 'Suspended')}</span>
+                        <span className="font-bold tabular-nums text-rose-600">{suspendedShopsCount}</span>
+                      </div>
+                    </div>
+                  </div>
 
+                  {/* Action Queue */}
                   <div className="rounded-xl border border-[#e3e7f8] bg-white p-5 flex-1">
                     <div className="flex items-center justify-between mb-3">
-                      <h3 className="text-sm font-bold text-[#1e2547]">Action Queue</h3>
+                      <h3 className="text-sm font-bold text-[#1e2547]">
+                        {bi('ការងាររង់ចាំអនុម័ត', 'Action Queue')}
+                      </h3>
                       <span className="text-xs text-[#7880a0] tabular-nums">
-                        {pendingPayments.length + openTickets.length} pending
+                        {pendingPayments.length + openTickets.length} {bi('កិច្ចការ', 'pending')}
                       </span>
                     </div>
                     {pendingPayments.length === 0 && openTickets.length === 0 ? (
                       <p className="text-xs text-[#7880a0] py-4">
-                        All subscription receipts and support tickets have been reviewed.
+                        {bi(
+                          'វិក្កយបត្រ និងសំណើជំនួយទាំងអស់ត្រូវបានដោះស្រាយរួចរាល់។',
+                          'All subscription receipts and support tickets have been reviewed.',
+                        )}
                       </p>
                     ) : (
                       <div className="divide-y divide-[#eef0ff] text-xs">
@@ -972,15 +1265,15 @@ export const SuperAdminView: React.FC = () => {
                             <div className="min-w-0">
                               <div className="font-semibold text-[#1e2547] truncate">{pp.shopName}</div>
                               <div className="text-[#7880a0] tabular-nums">
-                                Receipt · ${pp.amount.toFixed(2)}
+                                {pp.planName} · ${pp.amount.toFixed(2)}
                               </div>
                             </div>
                             <button
                               type="button"
-                              onClick={() => setActiveTab('platformPayments')}
-                              className="rounded-lg border border-[#dce1f5] px-2.5 py-1 font-semibold text-[#544ee8] hover:bg-[#eef0ff] whitespace-nowrap shrink-0"
+                              onClick={() => openPaymentModal(pp)}
+                              className="rounded-lg border border-[#dce1f5] px-2.5 py-1 font-semibold text-[#544ee8] hover:bg-[#eef0ff] whitespace-nowrap shrink-0 cursor-pointer"
                             >
-                              Inspect
+                              {bi('ពិនិត្យ', 'Inspect')}
                             </button>
                           </div>
                         ))}
@@ -993,9 +1286,9 @@ export const SuperAdminView: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => setActiveTab('tickets')}
-                              className="rounded-lg border border-[#dce1f5] px-2.5 py-1 font-semibold text-[#544ee8] hover:bg-[#eef0ff] whitespace-nowrap shrink-0"
+                              className="rounded-lg border border-[#dce1f5] px-2.5 py-1 font-semibold text-[#544ee8] hover:bg-[#eef0ff] whitespace-nowrap shrink-0 cursor-pointer"
                             >
-                              Reply
+                              {bi('ឆ្លើយតប', 'Reply')}
                             </button>
                           </div>
                         ))}
@@ -1008,24 +1301,26 @@ export const SuperAdminView: React.FC = () => {
               {/* Recent Audited Activities Table */}
               <div className="rounded-xl border border-[#e3e7f8] bg-white overflow-hidden">
                 <div className="flex items-center justify-between border-b border-[#e3e7f8] px-5 py-3.5">
-                  <h2 className="text-sm font-bold text-[#1e2547]">Recent Audited Activities</h2>
+                  <h2 className="text-sm font-bold text-[#1e2547]">
+                    {bi('សកម្មភាពសវនកម្មថ្មីៗ', 'Recent Audited Activities')}
+                  </h2>
                   <button
                     type="button"
                     onClick={() => setActiveTab('adminLogs')}
-                    className="text-xs font-semibold text-[#544ee8] hover:underline whitespace-nowrap shrink-0"
+                    className="text-xs font-semibold text-[#544ee8] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    View all ({adminLogs.length}) →
+                    {bi('មើលទាំងអស់', 'View all')} ({adminLogs.length}) →
                   </button>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-[#f8f9fd] text-[#7880a0] border-b border-[#e3e7f8]">
                       <tr>
-                        <th className="px-5 py-2.5 font-semibold">Severity</th>
-                        <th className="px-5 py-2.5 font-semibold">Action</th>
-                        <th className="px-5 py-2.5 font-semibold">Details</th>
-                        <th className="px-5 py-2.5 font-semibold">Actor</th>
-                        <th className="px-5 py-2.5 font-semibold text-right">Timestamp</th>
+                        <th className="px-5 py-2.5 font-semibold">{bi('កម្រិត', 'Severity')}</th>
+                        <th className="px-5 py-2.5 font-semibold">{bi('សកម្មភាព', 'Action')}</th>
+                        <th className="px-5 py-2.5 font-semibold">{bi('ព័ត៌មានលម្អិត', 'Details')}</th>
+                        <th className="px-5 py-2.5 font-semibold">{bi('អ្នកអនុវត្ត', 'Actor')}</th>
+                        <th className="px-5 py-2.5 font-semibold text-right">{bi('ពេលវេលា', 'Timestamp')}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#eef0ff]">
@@ -1054,10 +1349,13 @@ export const SuperAdminView: React.FC = () => {
               <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#e3e7f8] px-5 py-4">
                 <div>
                   <h2 className="text-sm font-bold text-[#1e2547]">
-                    Verified Accounts ({filteredUsers.length})
+                    {bi('គណនីបានផ្ទៀងផ្ទាត់', 'Verified Accounts')} ({filteredUsers.length})
                   </h2>
                   <p className="text-xs text-[#7880a0]">
-                    Super Admin and Shop Owner accounts registered via Telegram Mini App or onboarding wizard
+                    {bi(
+                      'គណនី Super Admin និងម្ចាស់ហាងដែលបានចុះឈ្មោះតាម Telegram',
+                      'Super Admin and Shop Owner accounts registered via Telegram Mini App or onboarding wizard',
+                    )}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
@@ -1067,7 +1365,7 @@ export const SuperAdminView: React.FC = () => {
                         key={roleKey}
                         type="button"
                         onClick={() => setUserRoleFilter(roleKey)}
-                        className={`rounded-md px-3 py-1.5 font-semibold transition-colors whitespace-nowrap ${
+                        className={`rounded-md px-3 py-1.5 font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                           userRoleFilter === roleKey
                             ? 'bg-white text-[#1e2547] shadow-xs'
                             : 'text-[#6c7496] hover:text-[#1e2547]'
@@ -1090,8 +1388,20 @@ export const SuperAdminView: React.FC = () => {
               </div>
 
               {filteredUsers.length === 0 ? (
-                <div className="p-10 text-center text-xs text-[#7880a0]">
-                  No accounts match the selected filter.
+                <div className="p-10 text-center space-y-3 text-xs text-[#7880a0]">
+                  <p>{bi('មិនមានគណនីត្រូវនឹងការស្វែងរកទេ។', 'No accounts match the selected filter.')}</p>
+                  {(userSearch || userRoleFilter !== 'all') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUserSearch('');
+                        setUserRoleFilter('all');
+                      }}
+                      className="rounded-lg border border-[#dce1f5] bg-white px-3.5 py-1.5 font-semibold text-[#544ee8] hover:bg-[#eef0ff]"
+                    >
+                      {bi('លុបការត្រង', 'Reset Filters')}
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="overflow-x-auto">
@@ -1100,11 +1410,11 @@ export const SuperAdminView: React.FC = () => {
                       <tr>
                         <th className="px-5 py-3 font-semibold">Telegram ID</th>
                         <th className="px-5 py-3 font-semibold">Username</th>
-                        <th className="px-5 py-3 font-semibold">Display Name</th>
-                        <th className="px-5 py-3 font-semibold">Phone</th>
-                        <th className="px-5 py-3 font-semibold">Linked Shop</th>
-                        <th className="px-5 py-3 font-semibold">Role</th>
-                        <th className="px-5 py-3 font-semibold text-right">Created</th>
+                        <th className="px-5 py-3 font-semibold">{bi('ឈ្មោះ', 'Display Name')}</th>
+                        <th className="px-5 py-3 font-semibold">{bi('ទូរស័ព្ទ', 'Phone')}</th>
+                        <th className="px-5 py-3 font-semibold">{bi('ហាងភ្ជាប់', 'Linked Shop')}</th>
+                        <th className="px-5 py-3 font-semibold">{bi('តួនាទី', 'Role')}</th>
+                        <th className="px-5 py-3 font-semibold text-right">{bi('ថ្ងៃចុះឈ្មោះ', 'Created')}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#eef0ff]">
@@ -1123,7 +1433,7 @@ export const SuperAdminView: React.FC = () => {
                                 <button
                                   type="button"
                                   onClick={() => openEditShop(ownedShop)}
-                                  className="font-semibold text-[#544ee8] hover:underline"
+                                  className="font-semibold text-[#544ee8] hover:underline cursor-pointer"
                                 >
                                   {pick(ownedShop.name)}
                                 </button>
@@ -1152,10 +1462,13 @@ export const SuperAdminView: React.FC = () => {
               <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#e3e7f8] px-5 py-4">
                 <div>
                   <h2 className="text-sm font-bold text-[#1e2547]">
-                    All Tenant Shops ({filteredShops.length})
+                    {bi('ហាងទាំងអស់នៅក្នុងប្រព័ន្ធ', 'All Tenant Shops')} ({filteredShops.length})
                   </h2>
                   <p className="text-xs text-[#7880a0]">
-                    Edit store details, open public storefronts, or suspend/reactivate tenant access
+                    {bi(
+                      'កែប្រែព័ត៌មានហាង បើកមើលហាងសាធារណៈ ឬផ្អាកដំណើរការហាង',
+                      'Edit store details, open public storefronts, or suspend/reactivate tenant access',
+                    )}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
@@ -1165,7 +1478,7 @@ export const SuperAdminView: React.FC = () => {
                         key={statusKey}
                         type="button"
                         onClick={() => setShopStatusFilter(statusKey)}
-                        className={`rounded-md px-3 py-1.5 font-semibold capitalize transition-colors whitespace-nowrap ${
+                        className={`rounded-md px-3 py-1.5 font-semibold capitalize transition-colors whitespace-nowrap cursor-pointer ${
                           shopStatusFilter === statusKey
                             ? 'bg-white text-[#1e2547] shadow-xs'
                             : 'text-[#6c7496] hover:text-[#1e2547]'
@@ -1175,7 +1488,7 @@ export const SuperAdminView: React.FC = () => {
                       </button>
                     ))}
                   </div>
-                  <div className="relative w-64">
+                  <div className="relative w-60">
                     <Search className="h-3.5 w-3.5 text-[#7880a0] absolute left-3 top-1/2 -translate-y-1/2" />
                     <input
                       value={shopSearch}
@@ -1184,88 +1497,133 @@ export const SuperAdminView: React.FC = () => {
                       className="w-full rounded-lg border border-[#dce1f5] bg-[#f8f9fd] pl-8 pr-3 py-1.5 text-xs text-[#1e2547] focus:border-[#544ee8] focus:bg-white focus:outline-none"
                     />
                   </div>
+                  <button
+                    type="button"
+                    onClick={handleExportShopsCsv}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#dce1f5] bg-white px-3 py-1.5 text-xs font-semibold text-[#1e2547] hover:bg-[#f4f6fc] whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" /> CSV
+                  </button>
                 </div>
               </div>
 
               {filteredShops.length === 0 ? (
-                <div className="p-10 text-center text-xs text-[#7880a0]">
-                  No shops match your search or status filter.
+                <div className="p-10 text-center space-y-3 text-xs text-[#7880a0]">
+                  <p>{bi('មិនមានហាងត្រូវនឹងការស្វែងរកទេ។', 'No shops match your search or status filter.')}</p>
+                  {(shopSearch || shopStatusFilter !== 'all') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShopSearch('');
+                        setShopStatusFilter('all');
+                      }}
+                      className="rounded-lg border border-[#dce1f5] bg-white px-3.5 py-1.5 font-semibold text-[#544ee8] hover:bg-[#eef0ff]"
+                    >
+                      {bi('លុបការត្រង', 'Reset Filters')}
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-[#f8f9fd] text-[#7880a0] border-b border-[#e3e7f8]">
                       <tr>
-                        <th className="px-5 py-3 font-semibold">Shop Name</th>
+                        <th className="px-5 py-3 font-semibold">{bi('ឈ្មោះហាង', 'Shop Name')}</th>
+                        <th className="px-5 py-3 font-semibold">{bi('ម្ចាស់ហាង', 'Owner')}</th>
                         <th className="px-5 py-3 font-semibold">Slug</th>
-                        <th className="px-5 py-3 font-semibold">Type</th>
-                        <th className="px-5 py-3 font-semibold">Currency / Rate</th>
-                        <th className="px-5 py-3 font-semibold">Status</th>
-                        <th className="px-5 py-3 font-semibold text-right">Actions</th>
+                        <th className="px-5 py-3 font-semibold">{bi('ប្រភេទ / រូបិយប័ណ្ណ', 'Type & Currency')}</th>
+                        <th className="px-5 py-3 font-semibold">{bi('ស្ថានភាព', 'Status')}</th>
+                        <th className="px-5 py-3 font-semibold text-right">{bi('សកម្មភាព', 'Actions')}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#eef0ff]">
-                      {filteredShops.map((s) => (
-                        <tr key={s.id} className="hover:bg-[#f8f9fd]">
-                          <td className="px-5 py-3">
-                            <div className="font-semibold text-[#1e2547]">{pick(s.name)}</div>
-                            <div className="text-[11px] text-[#7880a0]">{s.phone || s.telegramHandle}</div>
-                          </td>
-                          <td className="px-5 py-3 font-mono text-[#544ee8]">/shop/{s.slug}</td>
-                          <td className="px-5 py-3 text-[#6c7496] capitalize">{s.shopTypeSlug.replace('_', ' ')}</td>
-                          <td className="px-5 py-3 tabular-nums text-[#4b5378]">
-                            {s.currency} · {s.exchangeRate.toLocaleString()} ៛
-                          </td>
-                          <td className="px-5 py-3">
-                            <StatusLabel
-                              tone={s.status === 'active' ? 'emerald' : 'red'}
-                              label={
-                                s.disabledReason === 'subscription_expired'
-                                  ? 'Expired (Closed)'
-                                  : s.status === 'active'
-                                    ? 'Active'
-                                    : s.status
-                              }
-                            />
-                          </td>
-                          <td className="px-5 py-3 text-right">
-                            <div className="inline-flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setActiveStoreSlug(s.slug);
-                                  window.location.hash = `#/shop/${s.slug}`;
-                                  setWorkspace('storefront');
-                                }}
-                                title="Open public storefront"
-                                className="inline-flex items-center gap-1 rounded-lg border border-[#dce1f5] bg-white px-2.5 py-1.5 font-semibold text-[#4b5378] hover:bg-[#f4f6fc] hover:text-[#1e2547] whitespace-nowrap"
-                              >
-                                <ArrowUpRight className="h-3.5 w-3.5" /> Visit
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => openEditShop(s)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-[#dce1f5] bg-white px-3 py-1.5 font-semibold text-[#544ee8] hover:bg-[#eef0ff] whitespace-nowrap"
-                              >
-                                <Pencil className="h-3 w-3" /> Edit
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void toggleShopStatusAdmin(s.id, s.status === 'active' ? 'suspended' : 'active')
+                      {filteredShops.map((s) => {
+                        const owner = profiles.find((p) => p.id === s.ownerId);
+                        const shopSub = subscriptions.find((sub) => sub.shopId === s.id);
+                        const shopPlan = plans.find((pl) => pl.id === shopSub?.planId);
+                        return (
+                          <tr key={s.id} className="hover:bg-[#f8f9fd]">
+                            <td className="px-5 py-3">
+                              <div className="font-semibold text-[#1e2547]">{pick(s.name)}</div>
+                              <div className="text-[11px] text-[#7880a0]">{s.phone || s.telegramHandle}</div>
+                            </td>
+                            <td className="px-5 py-3">
+                              {owner ? (
+                                <div>
+                                  <div className="font-medium text-[#1e2547]">
+                                    {owner.firstName} {owner.lastName || ''}
+                                  </div>
+                                  <div className="font-mono text-[11px] text-[#544ee8]">@{owner.username}</div>
+                                </div>
+                              ) : (
+                                <span className="text-[#8d95b5]">—</span>
+                              )}
+                            </td>
+                            <td className="px-5 py-3 font-mono text-[#544ee8]">/shop/{s.slug}</td>
+                            <td className="px-5 py-3 tabular-nums text-[#4b5378]">
+                              <div className="capitalize">{s.shopTypeSlug.replace('_', ' ')}</div>
+                              <div className="text-[11px] text-[#7880a0]">
+                                {s.currency} · {s.exchangeRate.toLocaleString()} ៛
+                                {shopPlan ? ` · ${pick(shopPlan.name)}` : ''}
+                              </div>
+                            </td>
+                            <td className="px-5 py-3">
+                              <StatusLabel
+                                tone={s.status === 'active' ? 'emerald' : 'red'}
+                                label={
+                                  s.disabledReason === 'subscription_expired'
+                                    ? 'Expired (Closed)'
+                                    : s.status === 'active'
+                                      ? 'Active'
+                                      : s.status
                                 }
-                                className={`rounded-lg px-3 py-1.5 font-semibold whitespace-nowrap ${
-                                  s.status === 'active'
-                                    ? 'border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
-                                    : 'soft-btn-primary'
-                                }`}
-                              >
-                                {s.status === 'active' ? 'Suspend' : 'Activate'}
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
+                              />
+                            </td>
+                            <td className="px-5 py-3 text-right">
+                              <div className="inline-flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveStoreSlug(s.slug);
+                                    window.location.hash = `#/shop/${s.slug}`;
+                                    setWorkspace('storefront');
+                                  }}
+                                  title="Open public storefront"
+                                  className="inline-flex items-center gap-1 rounded-lg border border-[#dce1f5] bg-white px-2.5 py-1.5 font-semibold text-[#4b5378] hover:bg-[#f4f6fc] hover:text-[#1e2547] whitespace-nowrap cursor-pointer"
+                                >
+                                  <ArrowUpRight className="h-3.5 w-3.5" /> Visit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditShop(s)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-[#dce1f5] bg-white px-3 py-1.5 font-semibold text-[#544ee8] hover:bg-[#eef0ff] whitespace-nowrap cursor-pointer"
+                                >
+                                  <Pencil className="h-3 w-3" /> Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={savingAction === `status-${s.id}`}
+                                  onClick={async () => {
+                                    setSavingAction(`status-${s.id}`);
+                                    await toggleShopStatusAdmin(
+                                      s.id,
+                                      s.status === 'active' ? 'suspended' : 'active',
+                                    );
+                                    setSavingAction(null);
+                                  }}
+                                  className={`rounded-lg px-3 py-1.5 font-semibold whitespace-nowrap disabled:opacity-50 cursor-pointer ${
+                                    s.status === 'active'
+                                      ? 'border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                                      : 'soft-btn-primary'
+                                  }`}
+                                >
+                                  {s.status === 'active' ? 'Suspend' : 'Activate'}
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1292,7 +1650,9 @@ export const SuperAdminView: React.FC = () => {
                       <p className="mt-1.5 text-xs text-[#6c7496] leading-relaxed">{pick(st.description)}</p>
                     </div>
                     <div className="border-t border-[#eef0ff] pt-3 space-y-1.5">
-                      <div className="text-[11px] font-semibold text-[#7880a0]">Configured Variant Attributes</div>
+                      <div className="text-[11px] font-semibold text-[#7880a0]">
+                        {bi('លក្ខណៈផលិតផលលំនាំដើម', 'Configured Variant Attributes')}
+                      </div>
                       <div className="divide-y divide-[#f4f6fc] text-xs">
                         {st.attributeSchema.map((f) => (
                           <div key={f.key} className="py-1.5 flex items-center justify-between gap-2">
@@ -1333,7 +1693,9 @@ export const SuperAdminView: React.FC = () => {
 
                     <div className="space-y-4">
                       <div>
-                        <label className="block text-xs font-semibold text-[#4b5378]">Monthly Price (USD)</label>
+                        <label className="block text-xs font-semibold text-[#4b5378]">
+                          {bi('តម្លៃប្រចាំខែ (USD)', 'Monthly Price (USD)')}
+                        </label>
                         <input
                           type="number"
                           value={pl.priceMonthly}
@@ -1346,7 +1708,9 @@ export const SuperAdminView: React.FC = () => {
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-semibold text-[#4b5378]">Product Limit</label>
+                        <label className="block text-xs font-semibold text-[#4b5378]">
+                          {bi('ចំនួនទំនិញអតិបរមា', 'Product Limit')}
+                        </label>
                         <input
                           type="number"
                           value={pl.productLimit}
@@ -1374,9 +1738,9 @@ export const SuperAdminView: React.FC = () => {
                           pushToast('error', res.error || 'Could not save plan.');
                         }
                       }}
-                      className="soft-btn-primary w-full rounded-lg py-2.5 text-xs font-semibold disabled:opacity-50"
+                      className="soft-btn-primary w-full rounded-lg py-2.5 text-xs font-semibold disabled:opacity-50 cursor-pointer"
                     >
-                      {savingAction === pl.id ? 'Saving...' : 'Save Plan Config'}
+                      {savingAction === pl.id ? 'Saving...' : bi('រក្សាទុកការកំណត់កញ្ចប់', 'Save Plan Config')}
                     </button>
                   </div>
                 );
@@ -1389,10 +1753,13 @@ export const SuperAdminView: React.FC = () => {
               <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#e3e7f8] px-5 py-4">
                 <div>
                   <h2 className="text-sm font-bold text-[#1e2547]">
-                    Shop Subscriptions & Auto-Close Status ({filteredSubscriptions.length})
+                    {bi('ការជាវសេវា និងការបិទហាងស្វ័យប្រវត្តិ', 'Shop Subscriptions & Auto-Close Status')} ({filteredSubscriptions.length})
                   </h2>
                   <p className="text-xs text-[#7880a0]">
-                    Expired trials/subscriptions automatically close the shop storefront until renewed.
+                    {bi(
+                      'ហាងដែលផុតកំណត់សាកល្បង ឬកញ្ចប់សេវានឹងត្រូវបិទដោយស្វ័យប្រវត្តិរហូតដល់បន្តសុពលភាព។',
+                      'Expired trials/subscriptions automatically close the shop storefront until renewed.',
+                    )}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
@@ -1402,7 +1769,7 @@ export const SuperAdminView: React.FC = () => {
                         key={key}
                         type="button"
                         onClick={() => setSubFilter(key)}
-                        className={`rounded-md px-3 py-1.5 font-semibold capitalize transition-colors whitespace-nowrap ${
+                        className={`rounded-md px-3 py-1.5 font-semibold capitalize transition-colors whitespace-nowrap cursor-pointer ${
                           subFilter === key
                             ? 'bg-white text-[#1e2547] shadow-xs'
                             : 'text-[#6c7496] hover:text-[#1e2547]'
@@ -1425,20 +1792,32 @@ export const SuperAdminView: React.FC = () => {
               </div>
 
               {filteredSubscriptions.length === 0 ? (
-                <div className="p-10 text-center text-xs text-[#7880a0]">
-                  No subscriptions match the selected filter.
+                <div className="p-10 text-center space-y-3 text-xs text-[#7880a0]">
+                  <p>{bi('មិនមានការជាវសេវាត្រូវនឹងការត្រងទេ។', 'No subscriptions match the selected filter.')}</p>
+                  {(subSearch || subFilter !== 'all') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSubSearch('');
+                        setSubFilter('all');
+                      }}
+                      className="rounded-lg border border-[#dce1f5] bg-white px-3.5 py-1.5 font-semibold text-[#544ee8] hover:bg-[#eef0ff]"
+                    >
+                      {bi('លុបការត្រង', 'Reset Filters')}
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-[#f8f9fd] text-[#7880a0] border-b border-[#e3e7f8]">
                       <tr>
-                        <th className="px-5 py-3 font-semibold">Shop</th>
-                        <th className="px-5 py-3 font-semibold">Shop Status</th>
-                        <th className="px-5 py-3 font-semibold">Plan</th>
-                        <th className="px-5 py-3 font-semibold">Sub Status</th>
-                        <th className="px-5 py-3 font-semibold">Ends / Days Left</th>
-                        <th className="px-5 py-3 font-semibold text-right">Controls</th>
+                        <th className="px-5 py-3 font-semibold">{bi('ហាង', 'Shop')}</th>
+                        <th className="px-5 py-3 font-semibold">{bi('ស្ថានភាពហាង', 'Shop Status')}</th>
+                        <th className="px-5 py-3 font-semibold">{bi('គម្រោង', 'Plan')}</th>
+                        <th className="px-5 py-3 font-semibold">{bi('ស្ថានភាពកញ្ចប់', 'Sub Status')}</th>
+                        <th className="px-5 py-3 font-semibold">{bi('ផុតកំណត់ / នៅសល់', 'Ends / Days Left')}</th>
+                        <th className="px-5 py-3 font-semibold text-right">{bi('បញ្ជា', 'Controls')}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#eef0ff]">
@@ -1489,7 +1868,7 @@ export const SuperAdminView: React.FC = () => {
                                     await manageSubscriptionAdmin(sub.shopId, 'activate_30d');
                                     setSavingAction(null);
                                   }}
-                                  className="soft-btn-primary rounded-lg px-3 py-1.5 font-semibold disabled:opacity-50 whitespace-nowrap"
+                                  className="soft-btn-primary rounded-lg px-3 py-1.5 font-semibold disabled:opacity-50 whitespace-nowrap cursor-pointer"
                                 >
                                   +30d & Open
                                 </button>
@@ -1501,7 +1880,7 @@ export const SuperAdminView: React.FC = () => {
                                     await manageSubscriptionAdmin(sub.shopId, 'expire_now');
                                     setSavingAction(null);
                                   }}
-                                  className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50 whitespace-nowrap"
+                                  className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                                 >
                                   Expire & Close
                                 </button>
@@ -1522,10 +1901,13 @@ export const SuperAdminView: React.FC = () => {
               <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#e3e7f8] px-5 py-4">
                 <div>
                   <h2 className="text-sm font-bold text-[#1e2547]">
-                    Platform Subscription Payment Receipts ({filteredPayments.length})
+                    {bi('វិក្កយបត្របង់ប្រាក់សេវាវេទិកា', 'Platform Subscription Payment Receipts')} ({filteredPayments.length})
                   </h2>
                   <p className="text-xs text-[#7880a0]">
-                    Approving a receipt automatically extends the shop by +30 days, reopens auto-closed shops, and notifies the owner via Telegram Bot.
+                    {bi(
+                      'ការអនុម័តនឹងបន្ថែម +៣០ ថ្ងៃ បើកដំណើរការហាងឡើងវិញ និងផ្ញើដំណឹងតាម Telegram Bot ដោយស្វ័យប្រវត្តិ។',
+                      'Approving a receipt automatically extends the shop by +30 days, reopens auto-closed shops, and notifies the owner via Telegram Bot.',
+                    )}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
@@ -1535,7 +1917,7 @@ export const SuperAdminView: React.FC = () => {
                         key={statusKey}
                         type="button"
                         onClick={() => setPaymentFilter(statusKey)}
-                        className={`rounded-md px-3 py-1.5 font-semibold transition-colors whitespace-nowrap ${
+                        className={`rounded-md px-3 py-1.5 font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                           paymentFilter === statusKey
                             ? 'bg-white text-[#1e2547] shadow-xs'
                             : 'text-[#6c7496] hover:text-[#1e2547]'
@@ -1545,7 +1927,7 @@ export const SuperAdminView: React.FC = () => {
                       </button>
                     ))}
                   </div>
-                  <div className="relative w-56">
+                  <div className="relative w-52">
                     <Search className="h-3.5 w-3.5 text-[#7880a0] absolute left-3 top-1/2 -translate-y-1/2" />
                     <input
                       value={paymentSearch}
@@ -1554,39 +1936,59 @@ export const SuperAdminView: React.FC = () => {
                       className="w-full rounded-lg border border-[#dce1f5] bg-[#f8f9fd] pl-8 pr-3 py-1.5 text-xs text-[#1e2547] focus:border-[#544ee8] focus:bg-white focus:outline-none"
                     />
                   </div>
+                  <button
+                    type="button"
+                    onClick={handleExportPaymentsCsv}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#dce1f5] bg-white px-3 py-1.5 text-xs font-semibold text-[#1e2547] hover:bg-[#f4f6fc] whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" /> CSV
+                  </button>
                 </div>
               </div>
 
               {filteredPayments.length === 0 ? (
-                <div className="p-10 text-center text-xs text-[#7880a0]">
-                  No platform subscription payments match the current filter.
+                <div className="p-10 text-center space-y-3 text-xs text-[#7880a0]">
+                  <p>{bi('មិនមានប្រវត្តិបង់ប្រាក់ត្រូវនឹងការត្រងទេ។', 'No platform subscription payments match the current filter.')}</p>
+                  {(paymentSearch || paymentFilter !== 'all') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPaymentSearch('');
+                        setPaymentFilter('all');
+                      }}
+                      className="rounded-lg border border-[#dce1f5] bg-white px-3.5 py-1.5 font-semibold text-[#544ee8] hover:bg-[#eef0ff]"
+                    >
+                      {bi('លុបការត្រង', 'Reset Filters')}
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-[#f8f9fd] text-[#7880a0] border-b border-[#e3e7f8]">
                       <tr>
-                        <th className="px-5 py-3 font-semibold">Receipt</th>
-                        <th className="px-5 py-3 font-semibold">Shop</th>
-                        <th className="px-5 py-3 font-semibold">Plan</th>
-                        <th className="px-5 py-3 font-semibold">Submitted</th>
-                        <th className="px-5 py-3 font-semibold text-right">Amount</th>
-                        <th className="px-5 py-3 font-semibold">Status</th>
-                        <th className="px-5 py-3 font-semibold text-right">Review</th>
+                        <th className="px-5 py-3 font-semibold">{bi('វិក្កយបត្រ', 'Receipt')}</th>
+                        <th className="px-5 py-3 font-semibold">{bi('ហាង', 'Shop')}</th>
+                        <th className="px-5 py-3 font-semibold">{bi('គម្រោង', 'Plan')}</th>
+                        <th className="px-5 py-3 font-semibold">{bi('កាលបរិច្ឆេទ', 'Submitted')}</th>
+                        <th className="px-5 py-3 font-semibold text-right">{bi('ទឹកប្រាក់', 'Amount')}</th>
+                        <th className="px-5 py-3 font-semibold">{bi('ស្ថានភាព', 'Status')}</th>
+                        <th className="px-5 py-3 font-semibold text-right">{bi('ការត្រួតពិនិត្យ', 'Review')}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#eef0ff]">
                       {filteredPayments.map((pp) => {
                         const safeReceipt = sanitizeSafeImageSrc(pp.receiptPreview);
+                        const isSaving = savingAction === `pay-${pp.id}`;
                         return (
                           <tr key={pp.id} className="hover:bg-[#f8f9fd]">
                             <td className="px-5 py-3">
                               {safeReceipt ? (
                                 <button
                                   type="button"
-                                  onClick={() => setPreviewReceiptUrl(safeReceipt)}
-                                  className="h-12 w-12 overflow-hidden rounded-lg border border-[#dce1f5] bg-[#f8f9fd] hover:border-[#544ee8]"
-                                  title="Click to inspect uploaded receipt"
+                                  onClick={() => openPaymentModal(pp)}
+                                  className="h-12 w-12 overflow-hidden rounded-lg border border-[#dce1f5] bg-[#f8f9fd] hover:border-[#544ee8] cursor-pointer"
+                                  title="Click to inspect receipt and review"
                                 >
                                   <img
                                     src={safeReceipt}
@@ -1596,7 +1998,13 @@ export const SuperAdminView: React.FC = () => {
                                   />
                                 </button>
                               ) : (
-                                <span className="text-[#8d95b5]">No image</span>
+                                <button
+                                  type="button"
+                                  onClick={() => openPaymentModal(pp)}
+                                  className="text-[#544ee8] hover:underline cursor-pointer"
+                                >
+                                  Details
+                                </button>
                               )}
                             </td>
                             <td className="px-5 py-3">
@@ -1624,23 +2032,29 @@ export const SuperAdminView: React.FC = () => {
                                 <div className="inline-flex items-center gap-2">
                                   <button
                                     type="button"
-                                    onClick={() => void reviewPlatformPayment(pp.id, 'Paid')}
-                                    className="soft-btn-primary inline-flex items-center gap-1 rounded-lg px-3 py-1.5 font-semibold whitespace-nowrap"
+                                    disabled={isSaving}
+                                    onClick={() => void handleReviewPaymentAction(pp.id, 'Paid')}
+                                    className="soft-btn-primary inline-flex items-center gap-1 rounded-lg px-3 py-1.5 font-semibold whitespace-nowrap disabled:opacity-50 cursor-pointer"
                                   >
-                                    <CheckCircle2 className="h-3.5 w-3.5" /> Approve (+30d & Open)
+                                    <CheckCircle2 className="h-3.5 w-3.5" /> Approve (+30d)
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => void reviewPlatformPayment(pp.id, 'Rejected')}
-                                    className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap"
+                                    disabled={isSaving}
+                                    onClick={() => openPaymentModal(pp)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap disabled:opacity-50 cursor-pointer"
                                   >
                                     <XCircle className="h-3.5 w-3.5" /> Reject
                                   </button>
                                 </div>
                               ) : (
-                                <span className="text-[#8d95b5]">
-                                  {pp.reviewedBy ? `Reviewed by ${pp.reviewedBy}` : 'Completed'}
-                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => openPaymentModal(pp)}
+                                  className="text-[#7880a0] hover:text-[#544ee8] hover:underline cursor-pointer"
+                                >
+                                  {pp.reviewedBy ? `Reviewed by ${pp.reviewedBy}` : 'View'}
+                                </button>
                               )}
                             </td>
                           </tr>
@@ -1657,7 +2071,9 @@ export const SuperAdminView: React.FC = () => {
             <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
               <div className="xl:col-span-7 rounded-xl border border-[#e3e7f8] bg-white p-6 space-y-5 text-sm">
                 <div className="border-b border-[#eef0ff] pb-4">
-                  <h2 className="text-base font-bold text-[#1e2547]">Telegram Bot & Super Admin Alert Settings</h2>
+                  <h2 className="text-base font-bold text-[#1e2547]">
+                    {bi('ការកំណត់ Telegram Bot និងការជូនដំណឹង Admin', 'Telegram Bot & Super Admin Alert Settings')}
+                  </h2>
                   <p className="mt-1 text-xs text-[#7880a0]">
                     Configure bot identity and where subscription receipt alerts are dispatched.
                   </p>
@@ -1716,9 +2132,9 @@ export const SuperAdminView: React.FC = () => {
                         pushToast('error', res.error || 'Could not update Telegram settings.');
                       }
                     }}
-                    className="soft-btn-primary rounded-lg px-5 py-2.5 text-xs font-semibold disabled:opacity-50"
+                    className="soft-btn-primary rounded-lg px-5 py-2.5 text-xs font-semibold disabled:opacity-50 cursor-pointer"
                   >
-                    {savingAction === 'telegram' ? 'Saving...' : 'Save Telegram Config'}
+                    {savingAction === 'telegram' ? 'Saving...' : bi('រក្សាទុកការកំណត់ Telegram', 'Save Telegram Config')}
                   </button>
                 </div>
               </div>
@@ -1762,45 +2178,63 @@ export const SuperAdminView: React.FC = () => {
             <div className="space-y-6">
               <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
                 <div className="rounded-xl border border-[#e3e7f8] bg-white p-5">
-                  <div className="text-xs font-medium text-[#7880a0]">Platform Subscription Revenue</div>
+                  <div className="text-xs font-medium text-[#7880a0]">
+                    {bi('ចំណូលវេទិកាសរុប', 'Platform Subscription Revenue')}
+                  </div>
                   <div className="mt-2 text-2xl font-bold tabular-nums text-[#1e2547]">
                     ${platformRevenue.toFixed(2)}
                   </div>
                 </div>
                 <div className="rounded-xl border border-[#e3e7f8] bg-white p-5">
-                  <div className="text-xs font-medium text-[#7880a0]">Registered Merchants</div>
+                  <div className="text-xs font-medium text-[#7880a0]">
+                    {bi('ម្ចាស់ហាងបានចុះឈ្មោះ', 'Registered Merchants')}
+                  </div>
                   <div className="mt-2 text-2xl font-bold tabular-nums text-[#1e2547]">{shops.length}</div>
                 </div>
                 <div className="rounded-xl border border-[#e3e7f8] bg-white p-5">
-                  <div className="text-xs font-medium text-[#7880a0]">Paid Subscriptions</div>
+                  <div className="text-xs font-medium text-[#7880a0]">
+                    {bi('ការជាវដែលបានទូទាត់', 'Paid Subscriptions')}
+                  </div>
                   <div className="mt-2 text-2xl font-bold tabular-nums text-[#544ee8]">
-                    {platformPayments.filter((p) => p.status === 'Paid').length}
+                    {paidPayments.length}
                   </div>
                 </div>
                 <div className="rounded-xl border border-[#e3e7f8] bg-white p-5">
-                  <div className="text-xs font-medium text-[#7880a0]">Audited Admin Events</div>
+                  <div className="text-xs font-medium text-[#7880a0]">
+                    {bi('កំណត់ហេតុសវនកម្ម', 'Audited Admin Events')}
+                  </div>
                   <div className="mt-2 text-2xl font-bold tabular-nums text-[#1e2547]">{adminLogs.length}</div>
                 </div>
               </div>
 
               <div className="rounded-xl border border-[#e3e7f8] bg-white overflow-hidden">
-                <div className="border-b border-[#e3e7f8] px-5 py-4 flex items-center justify-between gap-4">
+                <div className="border-b border-[#e3e7f8] px-5 py-4 flex flex-wrap items-center justify-between gap-4">
                   <div>
-                    <h2 className="text-sm font-bold text-[#1e2547]">Plan Distribution & Revenue Summary</h2>
+                    <h2 className="text-sm font-bold text-[#1e2547]">
+                      {bi('សង្ខេបតាមគម្រោងសេវា', 'Plan Distribution & Revenue Summary')}
+                    </h2>
                     <p className="text-xs text-[#7880a0]">
                       Platform subscription revenue (${platformRevenue.toFixed(2)}) is strictly isolated from tenant customer order volume.
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={handleExportPaymentsCsv}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#dce1f5] bg-white px-3.5 py-2 text-xs font-semibold text-[#1e2547] hover:bg-[#f4f6fc] cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" /> {bi('នាំចេញរបាយការណ៍ទូទាត់ CSV', 'Export Payments CSV')}
+                  </button>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-[#f8f9fd] text-[#7880a0] border-b border-[#e3e7f8]">
                       <tr>
-                        <th className="px-5 py-3 font-semibold">Plan</th>
-                        <th className="px-5 py-3 font-semibold text-right">Monthly Price</th>
-                        <th className="px-5 py-3 font-semibold text-right">Product Limit</th>
-                        <th className="px-5 py-3 font-semibold text-right">Active Shops</th>
-                        <th className="px-5 py-3 font-semibold text-right">Trials</th>
+                        <th className="px-5 py-3 font-semibold">{bi('គម្រោង', 'Plan')}</th>
+                        <th className="px-5 py-3 font-semibold text-right">{bi('តម្លៃ/ខែ', 'Monthly Price')}</th>
+                        <th className="px-5 py-3 font-semibold text-right">{bi('កម្រិតទំនិញ', 'Product Limit')}</th>
+                        <th className="px-5 py-3 font-semibold text-right">{bi('ហាងសកម្ម', 'Active Shops')}</th>
+                        <th className="px-5 py-3 font-semibold text-right">{bi('សាកល្បង', 'Trials')}</th>
+                        <th className="px-5 py-3 font-semibold text-right">{bi('ចំណូលប្រមូលបាន', 'Collected')}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#eef0ff]">
@@ -1808,6 +2242,9 @@ export const SuperAdminView: React.FC = () => {
                         const planSubs = subscriptions.filter((sub) => sub.planId === pl.id);
                         const activeCount = planSubs.filter((sub) => sub.status === 'active').length;
                         const trialCount = planSubs.filter((sub) => sub.isTrial).length;
+                        const collected = paidPayments
+                          .filter((pp) => pp.planId === pl.id || pp.planName.includes(pl.name.en))
+                          .reduce((sum, pp) => sum + pp.amount, 0);
                         return (
                           <tr key={pl.id} className="hover:bg-[#f8f9fd]">
                             <td className="px-5 py-3 font-semibold text-[#1e2547]">{pick(pl.name)}</td>
@@ -1819,6 +2256,9 @@ export const SuperAdminView: React.FC = () => {
                               {activeCount}
                             </td>
                             <td className="px-5 py-3 text-right tabular-nums text-[#7880a0]">{trialCount}</td>
+                            <td className="px-5 py-3 text-right tabular-nums font-semibold text-[#544ee8]">
+                              ${collected.toFixed(2)}
+                            </td>
                           </tr>
                         );
                       })}
@@ -1833,7 +2273,9 @@ export const SuperAdminView: React.FC = () => {
             <div className="rounded-xl border border-[#e3e7f8] bg-white overflow-hidden">
               <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#e3e7f8] px-5 py-4">
                 <div>
-                  <h2 className="text-sm font-bold text-[#1e2547]">Support Tickets ({filteredTickets.length})</h2>
+                  <h2 className="text-sm font-bold text-[#1e2547]">
+                    {bi('សំណើជំនួយពីម្ចាស់ហាង', 'Support Tickets')} ({filteredTickets.length})
+                  </h2>
                   <p className="text-xs text-[#7880a0]">Merchant inquiries and resolution log</p>
                 </div>
                 <div className="flex items-center gap-1 rounded-lg bg-[#f4f6fc] p-1 text-xs">
@@ -1842,7 +2284,7 @@ export const SuperAdminView: React.FC = () => {
                       key={key}
                       type="button"
                       onClick={() => setTicketFilter(key)}
-                      className={`rounded-md px-3 py-1.5 font-semibold capitalize transition-colors ${
+                      className={`rounded-md px-3 py-1.5 font-semibold capitalize transition-colors cursor-pointer ${
                         ticketFilter === key
                           ? 'bg-white text-[#1e2547] shadow-xs'
                           : 'text-[#6c7496] hover:text-[#1e2547]'
@@ -1855,8 +2297,17 @@ export const SuperAdminView: React.FC = () => {
               </div>
 
               {filteredTickets.length === 0 ? (
-                <div className="p-10 text-center text-xs text-[#7880a0]">
-                  No support tickets match the selected status.
+                <div className="p-10 text-center space-y-3 text-xs text-[#7880a0]">
+                  <p>{bi('មិនមានសំណើជំនួយត្រូវនឹងការត្រងទេ។', 'No support tickets match the selected status.')}</p>
+                  {ticketFilter !== 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => setTicketFilter('all')}
+                      className="rounded-lg border border-[#dce1f5] bg-white px-3.5 py-1.5 font-semibold text-[#544ee8] hover:bg-[#eef0ff]"
+                    >
+                      {bi('បង្ហាញទាំងអស់', 'Show All Tickets')}
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="divide-y divide-[#eef0ff]">
@@ -1888,7 +2339,7 @@ export const SuperAdminView: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => void resolveTicketAdmin(tkt.id, ticketReply[tkt.id] || 'Resolved by support.')}
-                              className="soft-btn-primary rounded-lg px-4 py-2 font-semibold whitespace-nowrap shrink-0"
+                              className="soft-btn-primary rounded-lg px-4 py-2 font-semibold whitespace-nowrap shrink-0 cursor-pointer"
                             >
                               Resolve
                             </button>
@@ -1910,7 +2361,9 @@ export const SuperAdminView: React.FC = () => {
             <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
               <div className="xl:col-span-7 rounded-xl border border-[#e3e7f8] bg-white p-6 space-y-6 text-sm">
                 <div className="border-b border-[#eef0ff] pb-4">
-                  <h2 className="text-base font-bold text-[#1e2547]">Global Platform & Subscription QR Settings</h2>
+                  <h2 className="text-base font-bold text-[#1e2547]">
+                    {bi('ការកំណត់វេទិកា និង QR បង់ប្រាក់សេវា', 'Global Platform & Subscription QR Settings')}
+                  </h2>
                   <p className="mt-1 text-xs text-[#7880a0]">
                     Configure the free trial duration and your Super Admin KHQR / Bank QR shown to shop owners on the Subscription page.
                   </p>
@@ -2031,9 +2484,9 @@ export const SuperAdminView: React.FC = () => {
                       pushToast('error', res.error || 'Could not update system settings.');
                     }
                   }}
-                  className="soft-btn-primary rounded-lg px-5 py-2.5 text-xs font-semibold disabled:opacity-50"
+                  className="soft-btn-primary rounded-lg px-5 py-2.5 text-xs font-semibold disabled:opacity-50 cursor-pointer"
                 >
-                  {savingAction === 'settings' ? 'Saving...' : 'Save Platform & QR Settings'}
+                  {savingAction === 'settings' ? 'Saving...' : bi('រក្សាទុកការកំណត់ប្រព័ន្ធ និង QR', 'Save Platform & QR Settings')}
                 </button>
               </div>
 
@@ -2079,7 +2532,7 @@ export const SuperAdminView: React.FC = () => {
               <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#e3e7f8] px-5 py-4">
                 <div>
                   <h2 className="text-sm font-bold text-[#1e2547]">
-                    Immutable Admin Audit Logs ({filteredAuditLogs.length})
+                    {bi('កំណត់ហេតុសវនកម្ម Admin', 'Immutable Admin Audit Logs')} ({filteredAuditLogs.length})
                   </h2>
                   <p className="text-xs text-[#7880a0]">
                     Server-verified append-only log of Super Admin authentication and platform changes
@@ -2088,7 +2541,7 @@ export const SuperAdminView: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleExportAuditLogs}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#dce1f5] bg-white px-4 py-2 text-xs font-semibold text-[#1e2547] hover:bg-[#f4f6fc] hover:text-[#544ee8] whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#dce1f5] bg-white px-4 py-2 text-xs font-semibold text-[#1e2547] hover:bg-[#f4f6fc] hover:text-[#544ee8] whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Download className="h-3.5 w-3.5" /> Export Audit JSON
                 </button>
@@ -2101,7 +2554,7 @@ export const SuperAdminView: React.FC = () => {
                       key={sev}
                       type="button"
                       onClick={() => setAuditSeverityFilter(sev)}
-                      className={`rounded-md px-3 py-1 font-semibold capitalize transition-colors ${
+                      className={`rounded-md px-3 py-1 font-semibold capitalize transition-colors cursor-pointer ${
                         auditSeverityFilter === sev
                           ? 'bg-[#544ee8] text-white'
                           : 'text-[#6c7496] hover:text-[#1e2547]'
@@ -2123,42 +2576,70 @@ export const SuperAdminView: React.FC = () => {
               </div>
 
               {filteredAuditLogs.length === 0 ? (
-                <div className="p-10 text-center text-xs text-[#7880a0]">
-                  No audit log entries match the selected severity or search query.
+                <div className="p-10 text-center space-y-3 text-xs text-[#7880a0]">
+                  <p>No audit log entries match the selected severity or search query.</p>
+                  {(auditSearch || auditSeverityFilter !== 'all') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuditSearch('');
+                        setAuditSeverityFilter('all');
+                      }}
+                      className="rounded-lg border border-[#dce1f5] bg-white px-3.5 py-1.5 font-semibold text-[#544ee8] hover:bg-[#eef0ff]"
+                    >
+                      Reset Filters
+                    </button>
+                  )}
                 </div>
               ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-[#f8f9fd] text-[#7880a0] border-b border-[#e3e7f8]">
-                      <tr>
-                        <th className="px-5 py-3 font-semibold">Severity</th>
-                        <th className="px-5 py-3 font-semibold">Source</th>
-                        <th className="px-5 py-3 font-semibold">Action</th>
-                        <th className="px-5 py-3 font-semibold">Details</th>
-                        <th className="px-5 py-3 font-semibold">Actor / Target</th>
-                        <th className="px-5 py-3 font-semibold text-right">Timestamp</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#eef0ff]">
-                      {filteredAuditLogs.map((log) => (
-                        <tr key={log.id} className="hover:bg-[#f8f9fd]">
-                          <td className="px-5 py-3">{renderSeverityLabel(log.severity)}</td>
-                          <td className="px-5 py-3 font-mono text-[#6c7496]">{log.source || 'client'}</td>
-                          <td className="px-5 py-3 font-mono font-semibold text-[#1e2547] whitespace-nowrap">
-                            {log.action}
-                          </td>
-                          <td className="px-5 py-3 text-[#4b5378] max-w-md">{log.details}</td>
-                          <td className="px-5 py-3 text-[#7880a0]">
-                            {log.actorName} · {log.targetType}/{log.targetId}
-                          </td>
-                          <td className="px-5 py-3 text-right text-[#7880a0] tabular-nums whitespace-nowrap">
-                            {formatDate(log.createdAt)}
-                          </td>
+                <>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-[#f8f9fd] text-[#7880a0] border-b border-[#e3e7f8]">
+                        <tr>
+                          <th className="px-5 py-3 font-semibold">Severity</th>
+                          <th className="px-5 py-3 font-semibold">Source</th>
+                          <th className="px-5 py-3 font-semibold">Action</th>
+                          <th className="px-5 py-3 font-semibold">Details</th>
+                          <th className="px-5 py-3 font-semibold">Actor / Target</th>
+                          <th className="px-5 py-3 font-semibold text-right">Timestamp</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                      </thead>
+                      <tbody className="divide-y divide-[#eef0ff]">
+                        {filteredAuditLogs.slice(0, auditShowLimit).map((log) => (
+                          <tr key={log.id} className="hover:bg-[#f8f9fd]">
+                            <td className="px-5 py-3">{renderSeverityLabel(log.severity)}</td>
+                            <td className="px-5 py-3 font-mono text-[#6c7496]">{log.source || 'client'}</td>
+                            <td className="px-5 py-3 font-mono font-semibold text-[#1e2547] whitespace-nowrap">
+                              {log.action}
+                            </td>
+                            <td className="px-5 py-3 text-[#4b5378] max-w-md">{log.details}</td>
+                            <td className="px-5 py-3 text-[#7880a0]">
+                              {log.actorName} · {log.targetType}/{log.targetId}
+                            </td>
+                            <td className="px-5 py-3 text-right text-[#7880a0] tabular-nums whitespace-nowrap">
+                              {formatDate(log.createdAt)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  {filteredAuditLogs.length > auditShowLimit && (
+                    <div className="border-t border-[#eef0ff] bg-[#f8f9fd] px-5 py-3 flex items-center justify-between text-xs text-[#7880a0]">
+                      <span className="tabular-nums">
+                        Showing {Math.min(auditShowLimit, filteredAuditLogs.length)} of {filteredAuditLogs.length} entries
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setAuditShowLimit((n) => n + 50)}
+                        className="font-semibold text-[#544ee8] hover:underline cursor-pointer"
+                      >
+                        Load 50 more →
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -2166,7 +2647,12 @@ export const SuperAdminView: React.FC = () => {
       </div>
 
       {editingShop && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1e2547]/45 backdrop-blur-xs p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1e2547]/45 backdrop-blur-xs p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setEditingShop(null);
+          }}
+        >
           <form
             onSubmit={async (e) => {
               e.preventDefault();
@@ -2199,7 +2685,7 @@ export const SuperAdminView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setEditingShop(null)}
-                className="rounded-lg border border-[#e3e7f8] p-1.5 text-[#6c7496] hover:bg-[#f4f6fc]"
+                className="rounded-lg border border-[#e3e7f8] p-1.5 text-[#6c7496] hover:bg-[#f4f6fc] cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -2335,14 +2821,14 @@ export const SuperAdminView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setEditingShop(null)}
-                className="rounded-lg border border-[#dce1f5] bg-white px-4 py-2 font-semibold text-[#4b5378] hover:bg-[#f4f6fc]"
+                className="rounded-lg border border-[#dce1f5] bg-white px-4 py-2 font-semibold text-[#4b5378] hover:bg-[#f4f6fc] cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={savingAction === 'editShop'}
-                className="soft-btn-primary rounded-lg px-5 py-2 font-bold disabled:opacity-50"
+                className="soft-btn-primary rounded-lg px-5 py-2 font-bold disabled:opacity-50 cursor-pointer"
               >
                 {savingAction === 'editShop' ? 'Saving...' : 'Save Shop Changes'}
               </button>
@@ -2351,26 +2837,146 @@ export const SuperAdminView: React.FC = () => {
         </div>
       )}
 
-      {previewReceiptUrl && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1e2547]/55 backdrop-blur-xs p-4">
-          <div className="w-full max-w-lg rounded-2xl border border-[#e3e7f8] bg-white p-5 space-y-3 shadow-xl">
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-bold text-[#1e2547]">Subscription Payment Receipt</span>
+      {/* Desktop 2-Column Receipt Inspection & Approval Modal */}
+      {inspectingPayment && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1e2547]/55 backdrop-blur-xs p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setInspectingPayment(null);
+              setReviewNote('');
+            }
+          }}
+        >
+          <div className="w-full max-w-3xl rounded-2xl border border-[#e3e7f8] bg-white overflow-hidden shadow-xl">
+            <div className="flex items-center justify-between border-b border-[#e3e7f8] px-6 py-4">
+              <div>
+                <h3 className="text-sm font-bold text-[#1e2547]">
+                  {bi('ត្រួតពិនិត្យវិក្កយបត្របង់ប្រាក់', 'Subscription Payment Inspection')}
+                </h3>
+                <p className="text-xs text-[#7880a0] tabular-nums">
+                  {inspectingPayment.shopName} · {inspectingPayment.planName} · ${inspectingPayment.amount.toFixed(2)}
+                </p>
+              </div>
               <button
                 type="button"
-                onClick={() => setPreviewReceiptUrl(null)}
-                className="rounded-lg border border-[#e3e7f8] p-1.5 text-[#6c7496] hover:bg-[#f4f6fc]"
+                onClick={() => {
+                  setInspectingPayment(null);
+                  setReviewNote('');
+                }}
+                className="rounded-lg border border-[#e3e7f8] p-1.5 text-[#6c7496] hover:bg-[#f4f6fc] cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="rounded-xl border border-[#e3e7f8] bg-[#f8f9fd] p-3 flex justify-center">
-              <img
-                src={previewReceiptUrl}
-                alt="Subscription payment receipt"
-                referrerPolicy="no-referrer"
-                className="max-h-[70vh] rounded-lg object-contain bg-white"
-              />
+
+            <div className="grid grid-cols-1 md:grid-cols-12">
+              <div className="md:col-span-7 bg-[#f8f9fd] p-5 flex items-center justify-center border-b md:border-b-0 md:border-r border-[#e3e7f8]">
+                {sanitizeSafeImageSrc(inspectingPayment.receiptPreview) ? (
+                  <img
+                    src={sanitizeSafeImageSrc(inspectingPayment.receiptPreview) || ''}
+                    alt={`Receipt ${inspectingPayment.shopName}`}
+                    referrerPolicy="no-referrer"
+                    className="max-h-[65vh] rounded-lg border border-[#e3e7f8] object-contain bg-white"
+                  />
+                ) : (
+                  <div className="py-16 text-xs text-[#7880a0]">No receipt image attached.</div>
+                )}
+              </div>
+
+              <div className="md:col-span-5 p-6 flex flex-col justify-between space-y-5 text-xs">
+                <div className="space-y-3">
+                  <div className="flex justify-between py-1.5 border-b border-[#eef0ff]">
+                    <span className="text-[#7880a0]">Shop</span>
+                    <span className="font-semibold text-[#1e2547]">{inspectingPayment.shopName}</span>
+                  </div>
+                  <div className="flex justify-between py-1.5 border-b border-[#eef0ff]">
+                    <span className="text-[#7880a0]">Plan</span>
+                    <span className="font-semibold text-[#1e2547]">{inspectingPayment.planName}</span>
+                  </div>
+                  <div className="flex justify-between py-1.5 border-b border-[#eef0ff]">
+                    <span className="text-[#7880a0]">Amount</span>
+                    <span className="font-bold tabular-nums text-sm text-[#1e2547]">
+                      ${inspectingPayment.amount.toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between py-1.5 border-b border-[#eef0ff]">
+                    <span className="text-[#7880a0]">Submitted</span>
+                    <span className="tabular-nums text-[#4b5378]">{formatDate(inspectingPayment.submittedAt)}</span>
+                  </div>
+                  <div className="flex justify-between py-1.5 border-b border-[#eef0ff]">
+                    <span className="text-[#7880a0]">Status</span>
+                    <StatusLabel
+                      tone={
+                        inspectingPayment.status === 'Paid'
+                          ? 'emerald'
+                          : inspectingPayment.status === 'Rejected'
+                            ? 'red'
+                            : 'amber'
+                      }
+                      label={inspectingPayment.status}
+                    />
+                  </div>
+
+                  {inspectingPayment.status === 'Pending Verification' ? (
+                    <div className="pt-2 space-y-2">
+                      <label className="block font-semibold text-[#4b5378]">
+                        {bi('កំណត់ចំណាំ / មូលហេតុបដិសេធ (ជាជម្រើស)', 'Review Note / Rejection Reason (Optional)')}
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={reviewNote}
+                        onChange={(e) => setReviewNote(e.target.value)}
+                        placeholder="e.g. Unclear receipt or amount mismatch"
+                        className="w-full rounded-lg border border-[#dce1f5] bg-[#f8f9fd] px-3 py-2 text-xs text-[#1e2547] focus:border-[#544ee8] focus:bg-white focus:outline-none"
+                      />
+                      <div className="flex flex-wrap gap-1.5">
+                        {['Unclear receipt', 'Wrong amount', 'Wrong account'].map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => setReviewNote(preset)}
+                            className="rounded-md border border-[#e3e7f8] bg-[#f8f9fd] px-2 py-1 text-[11px] text-[#4b5378] hover:border-[#544ee8] hover:text-[#544ee8] cursor-pointer"
+                          >
+                            {preset}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    inspectingPayment.note && (
+                      <div className="rounded-lg border border-[#eef0ff] bg-[#f8f9fd] p-3 text-[#4b5378]">
+                        Note: {inspectingPayment.note}
+                      </div>
+                    )
+                  )}
+                </div>
+
+                {inspectingPayment.status === 'Pending Verification' && (
+                  <div className="flex gap-2 pt-3 border-t border-[#eef0ff]">
+                    <button
+                      type="button"
+                      disabled={savingAction === `pay-${inspectingPayment.id}`}
+                      onClick={() =>
+                        void handleReviewPaymentAction(inspectingPayment.id, 'Rejected', reviewNote)
+                      }
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50 cursor-pointer"
+                    >
+                      <XCircle className="h-3.5 w-3.5" /> Reject
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingAction === `pay-${inspectingPayment.id}`}
+                      onClick={() =>
+                        void handleReviewPaymentAction(inspectingPayment.id, 'Paid', reviewNote)
+                      }
+                      className="soft-btn-primary flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2.5 font-semibold disabled:opacity-50 cursor-pointer"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" /> Approve (+30d)
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </div>

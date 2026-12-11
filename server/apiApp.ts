@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import express from 'express';
 import type {NextFunction, Request, Response} from 'express';
 import type {
+  AdminLog,
   Banner,
   Category,
   Coupon,
@@ -50,6 +51,10 @@ interface AuthTokenPayload {
 const IS_VERCEL = process.env.VERCEL === '1';
 const ADMIN_TOKEN_TTL_MS = 1000 * 60 * 60 * 4; // 4 hours
 const OWNER_TOKEN_TTL_MS = 1000 * 60 * 60 * 24; // 24 hours
+const ADMIN_COOKIE_MAX_AGE_SEC = 60 * 60 * 4;
+const OWNER_COOKIE_MAX_AGE_SEC = 60 * 60 * 24;
+const OWNER_SESSION_COOKIE = 'sms_owner_session';
+const ADMIN_SESSION_COOKIE = 'sms_admin_session';
 const AUTH_RATE_WINDOW_MS = 1000 * 60 * 5; // 5 minutes
 const MAX_AUTH_FAILURES = 5;
 
@@ -66,9 +71,58 @@ function resolveSessionSigningKey(): string {
 
 const SESSION_SIGNING_KEY = resolveSessionSigningKey();
 
-const revokedTokenIds = new Set<string>();
+const revokedTokenIds = new Map<string, number>();
 const failedAttemptTracker = new Map<string, number[]>();
 const trackingAttemptTracker = new Map<string, number[]>();
+
+function revokeTokenId(jti: string | undefined, expMs: number | undefined): void {
+  if (!jti) return;
+  const now = Date.now();
+  for (const [key, exp] of revokedTokenIds.entries()) {
+    if (exp <= now) revokedTokenIds.delete(key);
+  }
+  revokedTokenIds.set(jti, expMs && expMs > now ? expMs : now + OWNER_TOKEN_TTL_MS);
+}
+
+function appendSetCookie(res: Response, cookieLine: string): void {
+  const existing = res.getHeader('Set-Cookie');
+  if (!existing) {
+    res.setHeader('Set-Cookie', cookieLine);
+  } else if (Array.isArray(existing)) {
+    res.setHeader('Set-Cookie', [...existing, cookieLine]);
+  } else {
+    res.setHeader('Set-Cookie', [String(existing), cookieLine]);
+  }
+}
+
+function setSessionCookie(res: Response, name: string, token: string, maxAgeSec: number): void {
+  const line = `${name}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`;
+  appendSetCookie(res, line);
+}
+
+function clearSessionCookie(res: Response, name: string): void {
+  const line = `${name}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None; Partitioned`;
+  appendSetCookie(res, line);
+}
+
+function parseRequestCookies(req: Request): Record<string, string> {
+  const raw = req.headers.cookie;
+  if (!raw || typeof raw !== 'string') return {};
+  const cookies: Record<string, string> = {};
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      cookies[key] = decodeURIComponent(val);
+    } catch {
+      cookies[key] = val;
+    }
+  }
+  return cookies;
+}
 
 function getEnvBootstrapKey(): string {
   return (process.env.ADMIN_BOOTSTRAP_KEY || '').trim();
@@ -145,14 +199,77 @@ function extractBearer(req: Request): string | null {
   return match ? match[1].trim() : null;
 }
 
+function extractAuthCandidate(
+  req: Request,
+  role: AuthTokenPayload['role'],
+): {token: string | null; viaCookie: boolean; cookieName: string} {
+  const cookieName = role === 'super_admin' ? ADMIN_SESSION_COOKIE : OWNER_SESSION_COOKIE;
+  const bearer = extractBearer(req);
+  if (bearer) {
+    return {token: bearer, viaCookie: false, cookieName};
+  }
+  const cookies = parseRequestCookies(req);
+  const cookieToken = cookies[cookieName];
+  if (cookieToken && cookieToken.trim()) {
+    return {token: cookieToken.trim(), viaCookie: true, cookieName};
+  }
+  return {token: null, viaCookie: false, cookieName};
+}
+
+function isTrustedCookieMutationRequest(req: Request): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return true;
+  }
+
+  const rawHost =
+    (typeof req.headers['x-forwarded-host'] === 'string' &&
+      req.headers['x-forwarded-host'].split(',')[0].trim()) ||
+    req.headers.host ||
+    '';
+
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (originHeader) {
+    if (!rawHost) return false;
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      return originHost === rawHost.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+
+  const xRequestedWith = req.headers['x-requested-with'];
+  if (typeof xRequestedWith === 'string' && xRequestedWith.trim().length > 0) {
+    return true;
+  }
+
+  const refererHeader = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
+  if (refererHeader && rawHost) {
+    try {
+      const refHost = new URL(refererHeader).host.toLowerCase();
+      return refHost === rawHost.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
 function requireSuperAdminBearer(req: Request, res: Response, next: NextFunction): void {
-  const token = extractBearer(req);
+  const {token, viaCookie, cookieName} = extractAuthCandidate(req, 'super_admin');
   if (!token) {
     res.status(401).json({error: 'Super Admin verification required.'});
     return;
   }
+  if (viaCookie && !isTrustedCookieMutationRequest(req)) {
+    res.status(403).json({error: 'Invalid request origin for cookie-authenticated mutation.'});
+    return;
+  }
   const verified = verifySessionToken(token, 'super_admin');
   if (!verified) {
+    if (viaCookie) clearSessionCookie(res, cookieName);
     res.status(403).json({error: 'Invalid or expired Super Admin session.'});
     return;
   }
@@ -161,13 +278,18 @@ function requireSuperAdminBearer(req: Request, res: Response, next: NextFunction
 }
 
 function requireShopOwnerBearer(req: Request, res: Response, next: NextFunction): void {
-  const token = extractBearer(req);
+  const {token, viaCookie, cookieName} = extractAuthCandidate(req, 'shop_owner');
   if (!token) {
     res.status(401).json({error: 'Shop Owner authentication required.'});
     return;
   }
+  if (viaCookie && !isTrustedCookieMutationRequest(req)) {
+    res.status(403).json({error: 'Invalid request origin for cookie-authenticated mutation.'});
+    return;
+  }
   const verified = verifySessionToken(token, 'shop_owner');
   if (!verified || !verified.shopId) {
+    if (viaCookie) clearSessionCookie(res, cookieName);
     res.status(403).json({error: 'Invalid or expired Shop Owner session.'});
     return;
   }
@@ -340,6 +462,46 @@ export function createApiApp(): express.Express {
       ok: true,
       storage: isSupabaseBackendActive() ? 'supabase' : 'local',
       runtime: IS_VERCEL ? 'vercel' : 'node',
+    });
+  });
+
+  app.get('/api/auth/session', (req, res) => {
+    const ownerCand = extractAuthCandidate(req, 'shop_owner');
+    const ownerSession = ownerCand.token ? verifySessionToken(ownerCand.token, 'shop_owner') : null;
+    const ownerProfile = ownerSession ? db.profiles.find((p) => p.id === ownerSession.sub) : undefined;
+    const ownerShop =
+      ownerSession && ownerProfile
+        ? db.shops.find((s) => s.id === ownerSession.shopId && s.ownerId === ownerProfile.id)
+        : undefined;
+
+    if (ownerCand.viaCookie && (!ownerSession || !ownerProfile || !ownerShop)) {
+      clearSessionCookie(res, OWNER_SESSION_COOKIE);
+    }
+
+    const adminCand = extractAuthCandidate(req, 'super_admin');
+    const adminSession = adminCand.token ? verifySessionToken(adminCand.token, 'super_admin') : null;
+    if (adminCand.viaCookie && !adminSession) {
+      clearSessionCookie(res, ADMIN_SESSION_COOKIE);
+    }
+
+    res.json({
+      ok: true,
+      owner:
+        ownerSession && ownerProfile && ownerShop
+          ? {
+              authenticated: true,
+              expiresAt: new Date(ownerSession.exp).toISOString(),
+              shopId: ownerShop.id,
+              shopSlug: ownerShop.slug,
+            }
+          : {authenticated: false},
+      admin: adminSession
+        ? {
+            authenticated: true,
+            expiresAt: new Date(adminSession.exp).toISOString(),
+            actorName: adminSession.actorName,
+          }
+        : {authenticated: false},
     });
   });
 
@@ -1009,6 +1171,7 @@ export function createApiApp(): express.Express {
       exp: expiresAt,
       jti: crypto.randomUUID(),
     });
+    setSessionCookie(res, OWNER_SESSION_COOKIE, token, OWNER_COOKIE_MAX_AGE_SEC);
 
     res.json({
       ok: true,
@@ -1114,6 +1277,7 @@ export function createApiApp(): express.Express {
       exp: expiresAt,
       jti: crypto.randomUUID(),
     });
+    setSessionCookie(res, OWNER_SESSION_COOKIE, token, OWNER_COOKIE_MAX_AGE_SEC);
 
     res.status(201).json({
       ok: true,
@@ -1273,6 +1437,7 @@ export function createApiApp(): express.Express {
       exp: expiresAt,
       jti: crypto.randomUUID(),
     });
+    setSessionCookie(res, OWNER_SESSION_COOKIE, token, OWNER_COOKIE_MAX_AGE_SEC);
 
     res.status(201).json({
       ok: true,
@@ -1332,6 +1497,7 @@ export function createApiApp(): express.Express {
       exp: expiresAt,
       jti: crypto.randomUUID(),
     });
+    setSessionCookie(res, OWNER_SESSION_COOKIE, token, OWNER_COOKIE_MAX_AGE_SEC);
 
     res.json({
       ok: true,
@@ -1375,11 +1541,17 @@ export function createApiApp(): express.Express {
     res.json({ok: true});
   });
 
-  app.post('/api/owner/auth/logout', requireShopOwnerBearer, (req, res) => {
-    const session = (req as Request & {ownerSession?: AuthTokenPayload}).ownerSession;
-    if (session?.jti) {
-      revokedTokenIds.add(session.jti);
+  app.post('/api/owner/auth/logout', (req, res) => {
+    const {token, viaCookie} = extractAuthCandidate(req, 'shop_owner');
+    if (viaCookie && !isTrustedCookieMutationRequest(req)) {
+      res.status(403).json({error: 'Invalid request origin.'});
+      return;
     }
+    const session = token ? verifySessionToken(token, 'shop_owner') : null;
+    if (session?.jti) {
+      revokeTokenId(session.jti, session.exp);
+    }
+    clearSessionCookie(res, OWNER_SESSION_COOKIE);
     res.json({ok: true});
   });
 
@@ -2174,8 +2346,11 @@ export function createApiApp(): express.Express {
   // =========================================================================
   app.get('/api/admin/bootstrap/status', (req, res) => {
     const envConfigured = Boolean(getEnvBootstrapKey());
-    const token = extractBearer(req);
+    const {token, viaCookie} = extractAuthCandidate(req, 'super_admin');
     const session = token ? verifySessionToken(token, 'super_admin') : null;
+    if (viaCookie && !session) {
+      clearSessionCookie(res, ADMIN_SESSION_COOKIE);
+    }
 
     res.json({
       mode: envConfigured ? 'env_key' : db.adminBootstrap ? 'claimed' : 'unclaimed',
@@ -2249,6 +2424,7 @@ export function createApiApp(): express.Express {
       severity: 'critical',
     });
     await persistDb();
+    setSessionCookie(res, ADMIN_SESSION_COOKIE, token, ADMIN_COOKIE_MAX_AGE_SEC);
 
     res.status(201).json({
       ok: true,
@@ -2327,6 +2503,7 @@ export function createApiApp(): express.Express {
       severity: 'info',
     });
     await persistDb();
+    setSessionCookie(res, ADMIN_SESSION_COOKIE, token, ADMIN_COOKIE_MAX_AGE_SEC);
 
     res.json({
       ok: true,
@@ -2336,20 +2513,27 @@ export function createApiApp(): express.Express {
     });
   });
 
-  app.post('/api/admin/auth/logout', requireSuperAdminBearer, async (req, res) => {
-    const session = (req as Request & {adminSession?: AuthTokenPayload}).adminSession;
-    if (session?.jti) {
-      revokedTokenIds.add(session.jti);
+  app.post('/api/admin/auth/logout', async (req, res) => {
+    const {token, viaCookie} = extractAuthCandidate(req, 'super_admin');
+    if (viaCookie && !isTrustedCookieMutationRequest(req)) {
+      res.status(403).json({error: 'Invalid request origin.'});
+      return;
     }
-    const auditEntry = appendAdminAudit({
-      actorName: session?.actorName || 'Super Admin',
-      action: 'ADMIN_SESSION_LOCKED',
-      targetType: 'system_auth',
-      targetId: 'super_admin_bootstrap',
-      details: 'Super Admin console manually locked and Bearer token revoked',
-      severity: 'info',
-    });
-    await persistDb();
+    const session = token ? verifySessionToken(token, 'super_admin') : null;
+    let auditEntry: AdminLog | undefined;
+    if (session?.jti) {
+      revokeTokenId(session.jti, session.exp);
+      auditEntry = appendAdminAudit({
+        actorName: session.actorName || 'Super Admin',
+        action: 'ADMIN_SESSION_LOCKED',
+        targetType: 'system_auth',
+        targetId: 'super_admin_bootstrap',
+        details: 'Super Admin console manually locked and session cookie cleared',
+        severity: 'info',
+      });
+      await persistDb();
+    }
+    clearSessionCookie(res, ADMIN_SESSION_COOKIE);
     res.json({ok: true, auditEntry});
   });
 
