@@ -103,6 +103,10 @@ export const SuperAdminView: React.FC = () => {
     storageStatus,
     refreshStorageStatus,
     syncAllDataToSupabase,
+    telegramAdminStatus,
+    refreshTelegramAdminStatus,
+    registerTelegramWebhookAdmin,
+    sendTelegramTestAdmin,
     adminVerified,
     adminSessionExpiresAt,
     adminBootstrapStatus,
@@ -206,6 +210,12 @@ export const SuperAdminView: React.FC = () => {
       active = false;
     };
   }, [refreshAdminBootstrapStatus]);
+
+  useEffect(() => {
+    if (adminVerified && activeTab === 'telegramSettings') {
+      void refreshTelegramAdminStatus();
+    }
+  }, [adminVerified, activeTab, refreshTelegramAdminStatus]);
 
   // Escape key closes active modal or mobile drawer
   useEffect(() => {
@@ -2144,37 +2154,134 @@ export const SuperAdminView: React.FC = () => {
                 </div>
               </div>
 
-              <div className="xl:col-span-5 rounded-xl border border-[#e3e7f8] bg-white p-6 space-y-4 text-xs">
-                <div className="flex items-center gap-3">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#eef0ff] text-[#544ee8]">
-                    <Bot className="h-5 w-5" />
+              <div className="xl:col-span-5 space-y-4 text-xs">
+                <div className="rounded-xl border border-[#e3e7f8] bg-white p-6 space-y-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#eef0ff] text-[#544ee8]">
+                        <Bot className="h-5 w-5" />
+                      </div>
+                      <div>
+                        <h3 className="text-sm font-bold text-[#1e2547]">Alert Routing & Security</h3>
+                        <p className="text-[#7880a0]">Server-side token isolation</p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void refreshTelegramAdminStatus()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#dce1f5] px-2.5 py-1.5 font-semibold text-[#4b5378] hover:border-[#544ee8] hover:text-[#544ee8] cursor-pointer"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" /> Check
+                    </button>
                   </div>
-                  <div>
-                    <h3 className="text-sm font-bold text-[#1e2547]">Alert Routing & Security</h3>
-                    <p className="text-[#7880a0]">Server-side token isolation</p>
+
+                  <div className="divide-y divide-[#eef0ff] pt-1">
+                    <div className="py-2 flex justify-between gap-2">
+                      <span className="text-[#7880a0]">Active Bot Handle</span>
+                      <span className="font-mono font-semibold text-[#1e2547]">
+                        {telegramAdminStatus?.botInfo?.username
+                          ? `@${telegramAdminStatus.botInfo.username}`
+                          : botUsername || '@SuperMiniShopBot'}
+                      </span>
+                    </div>
+                    <div className="py-2 flex justify-between gap-2">
+                      <span className="text-[#7880a0]">Server Bot Token</span>
+                      <span
+                        className={`font-semibold ${
+                          telegramAdminStatus?.botTokenConfigured
+                            ? telegramAdminStatus.botTokenFormatOk
+                              ? 'text-emerald-700'
+                              : 'text-amber-700'
+                            : 'text-rose-700'
+                        }`}
+                      >
+                        {telegramAdminStatus
+                          ? telegramAdminStatus.botTokenConfigured
+                            ? telegramAdminStatus.botTokenFormatOk
+                              ? 'Configured (Valid Format)'
+                              : 'Configured (Check Token Format)'
+                            : 'Missing TELEGRAM_BOT_TOKEN'
+                          : 'Checking...'}
+                      </span>
+                    </div>
+                    <div className="py-2 flex justify-between gap-2">
+                      <span className="text-[#7880a0]">Telegram Bot API</span>
+                      <span
+                        className={`font-semibold ${
+                          telegramAdminStatus?.botApiReachable ? 'text-emerald-700' : 'text-amber-700'
+                        }`}
+                      >
+                        {telegramAdminStatus
+                          ? telegramAdminStatus.botApiReachable
+                            ? 'Connected (getMe OK)'
+                            : telegramAdminStatus.botApiError || 'Not connected'
+                          : 'Checking...'}
+                      </span>
+                    </div>
+                    <div className="py-2 flex justify-between gap-2">
+                      <span className="text-[#7880a0]">Webhook Secret</span>
+                      <span className="font-semibold text-[#1e2547]">
+                        {telegramAdminStatus?.webhookSecretConfigured ? 'Configured' : 'Optional / Not set'}
+                      </span>
+                    </div>
+                    <div className="py-2 flex justify-between gap-2">
+                      <span className="text-[#7880a0]">Active Webhook URL</span>
+                      <span className="font-mono text-right text-[#1e2547] break-all max-w-[240px]">
+                        {telegramAdminStatus?.webhookInfo?.url || 'Not registered yet'}
+                      </span>
+                    </div>
+                    <div className="py-2 flex justify-between gap-2">
+                      <span className="text-[#7880a0]">Alert Chat ID</span>
+                      <span className="font-mono font-semibold text-[#1e2547]">
+                        {superAdminTelegramChatId || 'Not configured'}
+                      </span>
+                    </div>
                   </div>
+
+                  {telegramAdminStatus?.webhookInfo?.lastErrorMessage && (
+                    <div className="rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-rose-800">
+                      <div className="font-bold">Last Telegram Webhook Error:</div>
+                      <div className="mt-0.5 font-mono break-all">
+                        {telegramAdminStatus.webhookInfo.lastErrorMessage}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={savingAction === 'tg_webhook' || !telegramAdminStatus?.botTokenConfigured}
+                      onClick={async () => {
+                        setSavingAction('tg_webhook');
+                        await registerTelegramWebhookAdmin();
+                        setSavingAction(null);
+                      }}
+                      className="soft-btn-primary rounded-lg px-4 py-2 font-semibold disabled:opacity-50 cursor-pointer"
+                    >
+                      {savingAction === 'tg_webhook'
+                        ? 'Registering...'
+                        : bi('ភ្ជាប់ Webhook & Commands ស្វ័យប្រវត្តិ', 'Register Webhook & Commands')}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingAction === 'tg_test' || !telegramAdminStatus?.botTokenConfigured}
+                      onClick={async () => {
+                        setSavingAction('tg_test');
+                        await sendTelegramTestAdmin();
+                        setSavingAction(null);
+                      }}
+                      className="rounded-lg border border-[#dce1f5] bg-white px-4 py-2 font-semibold text-[#1e2547] hover:border-[#544ee8] hover:text-[#544ee8] disabled:opacity-50 cursor-pointer"
+                    >
+                      {savingAction === 'tg_test'
+                        ? 'Sending...'
+                        : bi('សាកល្បងផ្ញើសារ Bot', 'Send Test Alert')}
+                    </button>
+                  </div>
+
+                  <p className="text-[#6c7496] leading-relaxed">
+                    <code className="font-mono">TELEGRAM_BOT_TOKEN</code> and <code className="font-mono">TELEGRAM_WEBHOOK_SECRET</code> remain strictly server-side environment secrets and are never exposed to the browser.
+                  </p>
                 </div>
-                <div className="divide-y divide-[#eef0ff] pt-2">
-                  <div className="py-2.5 flex justify-between gap-2">
-                    <span className="text-[#7880a0]">Active Bot Handle</span>
-                    <span className="font-mono font-semibold text-[#1e2547]">{botUsername || '@SuperMiniShopBot'}</span>
-                  </div>
-                  <div className="py-2.5 flex justify-between gap-2">
-                    <span className="text-[#7880a0]">Alert Chat ID</span>
-                    <span className="font-mono font-semibold text-[#1e2547]">
-                      {superAdminTelegramChatId || 'Not configured'}
-                    </span>
-                  </div>
-                  <div className="py-2.5 flex justify-between gap-2">
-                    <span className="text-[#7880a0]">Fallback Contact</span>
-                    <span className="font-mono font-semibold text-[#544ee8]">
-                      {superAdminTelegramHandle || 'Not set'}
-                    </span>
-                  </div>
-                </div>
-                <p className="text-[#6c7496] leading-relaxed">
-                  <code className="font-mono">TELEGRAM_BOT_TOKEN</code> and <code className="font-mono">TELEGRAM_WEBHOOK_SECRET</code> remain strictly server-side environment secrets and are never exposed to the browser.
-                </p>
               </div>
             </div>
           )}

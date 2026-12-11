@@ -11,15 +11,15 @@ try {
 }
 
 function cleanServerEnv(raw: string | undefined): string {
-  const trimmed = (raw || '').trim();
+  let val = (raw || '').replace(/[\r\n]+/g, '').trim();
   if (
-    trimmed.length >= 2 &&
-    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+    val.length >= 2 &&
+    ((val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'")))
   ) {
-    return trimmed.slice(1, -1).trim();
+    val = val.slice(1, -1).trim();
   }
-  return trimmed;
+  return val;
 }
 import type {
   AdminLog,
@@ -417,8 +417,15 @@ function sanitizeTelegramTextLine(raw: unknown, maxLen = 140): string {
   return raw.replace(/[\r\n\t]+/g, ' ').trim().slice(0, maxLen);
 }
 
+interface TelegramInlineKeyboardButton {
+  text: string;
+  url?: string;
+  web_app?: {url: string};
+  callback_data?: string;
+}
+
 interface TelegramInlineKeyboardMarkup {
-  inline_keyboard: Array<Array<{text: string; url?: string}>>;
+  inline_keyboard: Array<Array<TelegramInlineKeyboardButton>>;
 }
 
 async function fetchTelegramApi(url: string, init: RequestInit): Promise<globalThis.Response> {
@@ -439,11 +446,53 @@ async function fetchTelegramApi(url: string, init: RequestInit): Promise<globalT
   throw lastErr;
 }
 
+async function callTelegramBotMethod<T = Record<string, unknown>>(
+  botToken: string,
+  method: string,
+  payload?: Record<string, unknown>,
+): Promise<{ok: boolean; result?: T; description?: string; error?: string}> {
+  try {
+    const res = await fetchTelegramApi(
+      `https://api.telegram.org/bot${encodeURIComponent(botToken)}/${method}`,
+      payload
+        ? {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(payload),
+          }
+        : {method: 'GET'},
+    );
+    const parsed = (await res.json().catch(() => null)) as
+      | {ok?: boolean; result?: T; description?: string}
+      | null;
+    if (!res.ok || !parsed?.ok) {
+      return {
+        ok: false,
+        description: parsed?.description,
+        error: parsed?.description || `Telegram API HTTP ${res.status}`,
+      };
+    }
+    return {ok: true, result: parsed.result};
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : 'Unknown error';
+    const causeCode =
+      err && typeof err === 'object' && 'cause' in err && err.cause && typeof err.cause === 'object'
+        ? String((err.cause as {code?: unknown}).code || '')
+        : '';
+    return {
+      ok: false,
+      error: /fetch failed/i.test(rawMsg)
+        ? `Cannot reach api.telegram.org${causeCode ? ` (${causeCode})` : ''}. Check network/DNS or outbound HTTPS.`
+        : rawMsg,
+    };
+  }
+}
+
 async function sendTelegramBotAlertDetailed(params: {
   chatId: string;
   text: string;
   photoDataUrl?: string;
-  replyMarkup?: TelegramInlineKeyboardMarkup | {inline_keyboard: Array<Array<{text: string; web_app?: {url: string}; url?: string}>>};
+  replyMarkup?: TelegramInlineKeyboardMarkup;
 }): Promise<{ok: boolean; error?: string}> {
   const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
   const chatId = params.chatId.trim();
@@ -1406,6 +1455,7 @@ export function createApiApp(): express.Express {
     const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
     if (!botToken) {
       res.status(503).json({
+        code: 'TELEGRAM_BOT_TOKEN_MISSING',
         error: 'Telegram Mini App signature verification requires TELEGRAM_BOT_TOKEN on server.',
       });
       return;
@@ -3295,6 +3345,160 @@ export function createApiApp(): express.Express {
     res.json({...result, auditEntry});
   });
 
+  app.get('/api/admin/telegram/status', requireSuperAdminBearer, async (req, res) => {
+    const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
+    const webhookSecret = cleanServerEnv(process.env.TELEGRAM_WEBHOOK_SECRET);
+    const origin = resolvePublicAppOrigin(req);
+    const httpsOrigin = origin.startsWith('https://') ? origin : null;
+    const suggestedWebhookUrl = `${origin}/api/telegram/webhook`;
+    const superAdminChatId = (db.systemSettings.superAdminTelegramChatId || '').trim();
+
+    let botApiReachable = false;
+    let botInfo: {id: number; username?: string; firstName?: string} | null = null;
+    let webhookInfo: {
+      url?: string;
+      hasCustomCertificate?: boolean;
+      pendingUpdateCount?: number;
+      lastErrorMessage?: string;
+    } | null = null;
+    let botApiError: string | null = null;
+
+    if (botToken) {
+      const [meRes, whRes] = await Promise.all([
+        callTelegramBotMethod<{id: number; username?: string; first_name?: string}>(botToken, 'getMe'),
+        callTelegramBotMethod<{
+          url?: string;
+          has_custom_certificate?: boolean;
+          pending_update_count?: number;
+          last_error_message?: string;
+        }>(botToken, 'getWebhookInfo'),
+      ]);
+      if (meRes.ok && meRes.result) {
+        botApiReachable = true;
+        botInfo = {
+          id: meRes.result.id,
+          username: meRes.result.username,
+          firstName: meRes.result.first_name,
+        };
+      } else {
+        botApiError = meRes.error || 'Could not reach Telegram Bot API.';
+      }
+      if (whRes.ok && whRes.result) {
+        webhookInfo = {
+          url: whRes.result.url || '',
+          hasCustomCertificate: Boolean(whRes.result.has_custom_certificate),
+          pendingUpdateCount: Number(whRes.result.pending_update_count || 0),
+          lastErrorMessage: whRes.result.last_error_message || undefined,
+        };
+      }
+    }
+
+    res.json({
+      ok: true,
+      botTokenConfigured: Boolean(botToken),
+      botTokenFormatOk: /^\d{6,15}:[A-Za-z0-9_-]{20,}$/.test(botToken),
+      webhookSecretConfigured: Boolean(webhookSecret),
+      superAdminChatConfigured: isValidTelegramChatId(superAdminChatId),
+      httpsAppReady: Boolean(httpsOrigin),
+      suggestedWebhookUrl,
+      botApiReachable,
+      botApiError,
+      botInfo,
+      webhookInfo,
+    });
+  });
+
+  app.post('/api/admin/telegram/set-webhook', requireSuperAdminBearer, async (req, res) => {
+    const session = (req as Request & {adminSession?: AuthTokenPayload}).adminSession!;
+    const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
+    if (!botToken) {
+      res.status(400).json({error: 'TELEGRAM_BOT_TOKEN is not configured on the server.'});
+      return;
+    }
+
+    const origin = resolvePublicAppOrigin(req);
+    if (!origin.startsWith('https://')) {
+      res.status(400).json({
+        error: `Telegram requires an HTTPS webhook URL. Current resolved origin is "${origin}". Set VITE_APP_URL=https://... or open from your HTTPS Vercel/production domain.`,
+      });
+      return;
+    }
+
+    const webhookUrl = `${origin}/api/telegram/webhook`;
+    const webhookSecret = cleanServerEnv(process.env.TELEGRAM_WEBHOOK_SECRET);
+    const setRes = await callTelegramBotMethod(botToken, 'setWebhook', {
+      url: webhookUrl,
+      ...(webhookSecret ? {secret_token: webhookSecret} : {}),
+      allowed_updates: ['message', 'callback_query'],
+      drop_pending_updates: false,
+    });
+
+    if (!setRes.ok) {
+      res.status(502).json({error: setRes.error || 'Telegram setWebhook failed.'});
+      return;
+    }
+
+    await callTelegramBotMethod(botToken, 'setMyCommands', {
+      commands: [
+        {command: 'start', description: 'Open SUPER MINI SHOP / បើកកម្មវិធីហាង'},
+        {command: 'myshop', description: 'Manage my shop / គ្រប់គ្រងហាងរបស់ខ្ញុំ'},
+        {command: 'help', description: 'Bot guide & support / ជំនួយការប្រើប្រាស់'},
+      ],
+    });
+
+    const auditEntry = appendAdminAudit({
+      actorName: session.actorName,
+      action: 'TELEGRAM_SET_WEBHOOK',
+      targetType: 'telegram_bot',
+      targetId: 'webhook',
+      details: `Registered Telegram webhook -> ${webhookUrl}`,
+      severity: 'info',
+    });
+    await persistDb(['adminLogs']);
+    res.json({ok: true, webhookUrl, auditEntry});
+  });
+
+  app.post('/api/admin/telegram/test', requireSuperAdminBearer, async (req, res) => {
+    const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
+    if (!botToken) {
+      res.status(400).json({error: 'TELEGRAM_BOT_TOKEN is not configured on the server.'});
+      return;
+    }
+    const chatId = (db.systemSettings.superAdminTelegramChatId || '').trim();
+    if (!isValidTelegramChatId(chatId)) {
+      res.status(400).json({
+        error: 'Configure a valid numeric Super Admin Telegram Chat ID first (then send /start to your bot).',
+      });
+      return;
+    }
+
+    const origin = resolvePublicAppOrigin(req);
+    const httpsOrigin = origin.startsWith('https://') ? origin : null;
+    const sendRes = await sendTelegramBotAlertDetailed({
+      chatId,
+      text: [
+        '✅ SUPER MINI SHOP · Telegram Bot Test Successful!',
+        `━━━━━━━━━━━━━━━━━━`,
+        `🤖 Bot Handle: ${db.systemSettings.botUsername || '@SuperMiniShopBot'}`,
+        `🗄️ Storage: Supabase PostgreSQL (${db.shops.length} shops, ${db.orders.length} orders)`,
+        `🌐 App URL: ${origin}`,
+      ].join('\n'),
+      replyMarkup: httpsOrigin
+        ? {
+            inline_keyboard: [
+              [{text: '🛡️ Open Super Admin', web_app: {url: `${httpsOrigin}/#/admin`}}],
+            ],
+          }
+        : undefined,
+    });
+
+    if (!sendRes.ok) {
+      res.status(502).json({error: sendRes.error || 'Failed to deliver Telegram test message.'});
+      return;
+    }
+    res.json({ok: true});
+  });
+
   app.post('/api/telegram/webhook', async (req, res) => {
     const expectedSecret = cleanServerEnv(process.env.TELEGRAM_WEBHOOK_SECRET);
     const headerSecret = String(req.headers['x-telegram-bot-api-secret-token'] || '').trim();
@@ -3304,26 +3508,201 @@ export function createApiApp(): express.Express {
     }
 
     const update = (req.body || {}) as {
-      message?: {text?: string; chat?: {id?: number | string}};
+      message?: {
+        text?: string;
+        chat?: {id?: number | string};
+        from?: {id?: number | string; username?: string; first_name?: string};
+      };
+      callback_query?: {
+        id?: string;
+        data?: string;
+        from?: {id?: number | string; username?: string; first_name?: string};
+        message?: {chat?: {id?: number | string}};
+      };
     };
+
+    const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
+    const origin = resolvePublicAppOrigin(req);
+    const httpsOrigin = origin.startsWith('https://') ? origin : null;
+
+    if (update.callback_query?.id) {
+      if (botToken) {
+        await callTelegramBotMethod(botToken, 'answerCallbackQuery', {
+          callback_query_id: update.callback_query.id,
+        });
+      }
+      const cbChatId =
+        update.callback_query.message?.chat?.id !== undefined
+          ? String(update.callback_query.message.chat.id).trim()
+          : update.callback_query.from?.id !== undefined
+            ? String(update.callback_query.from.id).trim()
+            : '';
+      if (isValidTelegramChatId(cbChatId) && update.callback_query.data === 'help') {
+        await sendTelegramBotAlertDetailed({
+          chatId: cbChatId,
+          text: [
+            '📘 ជំនួយ SUPER MINI SHOP Bot',
+            '• /start — បើកកម្មវិធីបង្កើត ឬគ្រប់គ្រងហាង',
+            '• /myshop — មើលព័ត៌មានហាង និងបើកផ្ទាំងគ្រប់គ្រង',
+            '• រាល់ការបញ្ជាទិញថ្មី នឹងផ្ញើសារជូនដំណឹងមកទីនេះភ្លាមៗ!',
+          ].join('\n'),
+        });
+      }
+      res.json({ok: true});
+      return;
+    }
+
     const messageText = typeof update?.message?.text === 'string' ? update.message.text.trim() : '';
     const chatIdRaw = update?.message?.chat?.id !== undefined ? String(update.message.chat.id).trim() : '';
+    if (!isValidTelegramChatId(chatIdRaw)) {
+      res.json({ok: true});
+      return;
+    }
 
-    if (isValidTelegramChatId(chatIdRaw) && messageText.startsWith('/start')) {
-      const origin = resolvePublicAppOrigin(req);
-      const httpsOrigin = origin.startsWith('https://') ? origin : null;
+    const senderId =
+      update?.message?.from?.id !== undefined ? String(update.message.from.id).trim() : chatIdRaw;
+    const senderUsername = (update?.message?.from?.username || '')
+      .replace(/^@/, '')
+      .toLowerCase();
+
+    const ownerProfile = db.profiles.find(
+      (p) =>
+        p.telegramUserId === senderId ||
+        p.telegramUserId === chatIdRaw ||
+        (senderUsername && p.username.toLowerCase() === senderUsername),
+    );
+    const ownerShop = ownerProfile
+      ? db.shops.find((s) => s.ownerId === ownerProfile.id)
+      : undefined;
+
+    const cmd = messageText.split(/\s+/)[0]?.toLowerCase() || '';
+
+    if (cmd.startsWith('/help') || /^help$/i.test(messageText)) {
+      const supportHandle = db.systemSettings.superAdminTelegramHandle || '';
       const result = await sendTelegramBotAlertDetailed({
         chatId: chatIdRaw,
-        text: httpsOrigin
-          ? '🛍️ សូមស្វាគមន៍មកកាន់ SUPER MINI SHOP!\nចុចប៊ូតុងខាងក្រោមដើម្បីបង្កើត ឬគ្រប់គ្រងហាងរបស់អ្នក៖'
-          : `🛍️ Welcome to SUPER MINI SHOP!\nOpen app: ${origin}`,
+        text: [
+          '📘 ជំនួយ SUPER MINI SHOP Bot · Help',
+          '━━━━━━━━━━━━━━━━━━',
+          '1️⃣ ចុចប៊ូតុងខាងក្រោមដើម្បីបង្កើតហាងក្នុង ១០ វិនាទី (1 Telegram = 1 Shop)',
+          '2️⃣ ប្រើ /myshop ដើម្បីបើកផ្ទាំងគ្រប់គ្រងហាង និងតំណលក់របស់អ្នក',
+          '3️⃣ ពេលអតិថិជនបញ្ជាទិញ ឬផ្ញើវិក្កយបត្រ QR Bot នឹងផ្ញើសារប្រាប់ភ្លាមៗ',
+          supportHandle ? `💬 ទាក់ទង Admin: ${supportHandle}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
         replyMarkup: httpsOrigin
           ? {
               inline_keyboard: [
-                [{text: '🚀 បើក SUPER MINI SHOP', web_app: {url: httpsOrigin}}],
+                [
+                  {
+                    text: ownerShop ? '🏪 បើកផ្ទាំងគ្រប់គ្រងហាង' : '🚀 បង្កើតហាងរបស់ខ្ញុំ',
+                    web_app: {url: ownerShop ? `${httpsOrigin}/#/owner` : `${httpsOrigin}/#/onboarding`},
+                  },
+                ],
               ],
             }
           : undefined,
+      });
+      res.json({ok: result.ok, ...(result.error ? {error: result.error} : {})});
+      return;
+    }
+
+    if (cmd.startsWith('/myshop') || cmd.startsWith('/orders')) {
+      if (ownerShop) {
+        const shopOrdersCount = db.orders.filter((o) => o.shopId === ownerShop.id).length;
+        const pendingOrdersCount = db.orders.filter(
+          (o) => o.shopId === ownerShop.id && o.status === 'Pending',
+        ).length;
+        const storefrontUrl = `${origin}/#/shop/${ownerShop.slug}`;
+        const ownerAdminUrl = `${origin}/#/owner`;
+        const result = await sendTelegramBotAlertDetailed({
+          chatId: chatIdRaw,
+          text: [
+            `🏪 ${ownerShop.name.km} (${ownerShop.name.en})`,
+            `━━━━━━━━━━━━━━━━━━`,
+            `🔗 តំណហាង: ${storefrontUrl}`,
+            `📊 ការបញ្ជាទិញសរុប: ${shopOrdersCount} (រង់ចាំ: ${pendingOrdersCount})`,
+            `🟢 ស្ថានភាព: ${ownerShop.status === 'active' ? 'កំពុងបើកលក់ · Active' : 'បានផ្អាក · Disabled'}`,
+          ].join('\n'),
+          replyMarkup: httpsOrigin
+            ? {
+                inline_keyboard: [
+                  [{text: '📦 Open Shop Admin / គ្រប់គ្រងហាង', web_app: {url: `${httpsOrigin}/#/owner`}}],
+                  [{text: '🛍️ Open Storefront / មើលហាង', web_app: {url: `${httpsOrigin}/#/shop/${ownerShop.slug}`}}],
+                ],
+              }
+            : {
+                inline_keyboard: [[{text: '📦 Open Shop Admin', url: ownerAdminUrl}]],
+              },
+        });
+        res.json({ok: result.ok, ...(result.error ? {error: result.error} : {})});
+        return;
+      }
+
+      const result = await sendTelegramBotAlertDetailed({
+        chatId: chatIdRaw,
+        text: httpsOrigin
+          ? '🛍️ អ្នកមិនទាន់មានហាងនៅឡើយទេ!\nចុចប៊ូតុងខាងក្រោមដើម្បីបង្កើតហាងរបស់អ្នកដោយឥតគិតថ្លៃ៖'
+          : `🛍️ You don't have a shop yet. Create one here: ${origin}/#/onboarding`,
+        replyMarkup: httpsOrigin
+          ? {
+              inline_keyboard: [
+                [{text: '🚀 បង្កើតហាងឥឡូវនេះ · Create Shop', web_app: {url: `${httpsOrigin}/#/onboarding`}}],
+              ],
+            }
+          : undefined,
+      });
+      res.json({ok: result.ok, ...(result.error ? {error: result.error} : {})});
+      return;
+    }
+
+    if (cmd.startsWith('/start')) {
+      const startParam = messageText.slice(cmd.length).trim();
+      const targetShopSlug = startParam.startsWith('shop_') ? startParam.slice('shop_'.length) : '';
+      const linkedShop = targetShopSlug
+        ? db.shops.find((s) => s.slug.toLowerCase() === targetShopSlug.toLowerCase())
+        : undefined;
+
+      if (linkedShop && httpsOrigin) {
+        const result = await sendTelegramBotAlertDetailed({
+          chatId: chatIdRaw,
+          text: `🛍️ សូមស្វាគមន៍មកកាន់ ${linkedShop.name.km} (${linkedShop.name.en})!\nចុចប៊ូតុងខាងក្រោមដើម្បីមើលទំនិញ និងបញ្ជាទិញ៖`,
+          replyMarkup: {
+            inline_keyboard: [
+              [{text: `🛍️ បើកហាង ${linkedShop.name.en}`, web_app: {url: `${httpsOrigin}/#/shop/${linkedShop.slug}`}}],
+            ],
+          },
+        });
+        res.json({ok: result.ok, ...(result.error ? {error: result.error} : {})});
+        return;
+      }
+
+      const replyMarkup: TelegramInlineKeyboardMarkup | undefined = httpsOrigin
+        ? ownerShop
+          ? {
+              inline_keyboard: [
+                [{text: '📦 បើកផ្ទាំងគ្រប់គ្រងហាង · Shop Admin', web_app: {url: `${httpsOrigin}/#/owner`}}],
+                [{text: '🛍️ មើលហាងរបស់ខ្ញុំ · Storefront', web_app: {url: `${httpsOrigin}/#/shop/${ownerShop.slug}`}}],
+                [{text: 'ℹ️ ជំនួយ · Help', callback_data: 'help'}],
+              ],
+            }
+          : {
+              inline_keyboard: [
+                [{text: '🚀 បើក SUPER MINI SHOP · Create Shop', web_app: {url: `${httpsOrigin}/#/onboarding`}}],
+                [{text: 'ℹ️ ជំនួយ · Help', callback_data: 'help'}],
+              ],
+            }
+        : undefined;
+
+      const result = await sendTelegramBotAlertDetailed({
+        chatId: chatIdRaw,
+        text: ownerShop
+          ? `👋 សូមស្វាគមន៍ការត្រឡប់មកវិញ, ${ownerProfile?.firstName || 'Merchant'}!\n🏪 ហាងរបស់អ្នក៖ ${ownerShop.name.km} (/${ownerShop.slug})\nចុចប៊ូតុងខាងក្រោមដើម្បីគ្រប់គ្រងហាង ឬមើលការបញ្ជាទិញ៖`
+          : httpsOrigin
+            ? `🛍️ សូមស្វាគមន៍មកកាន់ SUPER MINI SHOP!\nTelegram ID របស់អ្នកគឺ ${chatIdRaw}។ ចុចប៊ូតុងខាងក្រោមដើម្បីបង្កើតហាងអនឡាញរបស់អ្នកភ្លាមៗ៖`
+            : `🛍️ Welcome to SUPER MINI SHOP!\nOpen app: ${origin}`,
+        replyMarkup,
       });
       res.json({ok: result.ok, ...(result.error ? {error: result.error} : {})});
       return;

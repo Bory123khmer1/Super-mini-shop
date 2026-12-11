@@ -319,14 +319,41 @@ function isMissingTableError(error) {
   return code === "42P01" || code === "PGRST205";
 }
 function cleanEnvVal(raw) {
-  const trimmed = (raw || "").trim();
-  if (trimmed.length >= 2 && (trimmed.startsWith('"') && trimmed.endsWith('"') || trimmed.startsWith("'") && trimmed.endsWith("'"))) {
-    return trimmed.slice(1, -1).trim();
+  let val = (raw || "").replace(/[\r\n]+/g, "").trim();
+  if (val.length >= 2 && (val.startsWith('"') && val.endsWith('"') || val.startsWith("'") && val.endsWith("'"))) {
+    val = val.slice(1, -1).trim();
   }
-  return trimmed;
+  if (/^Bearer\s+/i.test(val)) {
+    val = val.replace(/^Bearer\s+/i, "").trim();
+  }
+  return val;
+}
+function detectInvalidServiceKeyReason(key) {
+  if (!key) return "SUPABASE_SERVICE_ROLE_KEY is missing.";
+  if (/^(your_|placeholder|example|replace_)/i.test(key)) {
+    return "SUPABASE_SERVICE_ROLE_KEY is still set to a placeholder value.";
+  }
+  if (key.startsWith("sb_publishable_")) {
+    return "SUPABASE_SERVICE_ROLE_KEY is using a publishable key instead of a service_role / sb_secret_ key.";
+  }
+  const parts = key.split(".");
+  if (parts.length === 3 && key.startsWith("eyJ")) {
+    try {
+      const payloadJson = Buffer.from(parts[1], "base64url").toString("utf8");
+      const parsed = JSON.parse(payloadJson);
+      if (parsed.role === "anon") {
+        return 'SUPABASE_SERVICE_ROLE_KEY is currently an "anon" JWT key. Replace it with your Supabase "service_role" (or "sb_secret_...") key.';
+      }
+    } catch {
+    }
+  }
+  return null;
 }
 function formatSupabaseConnectionError(error) {
   const msg = String(error?.message || "Supabase connection failed.");
+  if (/invalid api key/i.test(msg)) {
+    return 'Supabase rejected SUPABASE_SERVICE_ROLE_KEY ("Invalid API key"). Verify SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY belong to the same project, use the secret/service_role key (not anon), and have no quotes or line breaks.';
+  }
   if (/fetch failed/i.test(msg)) {
     const details = typeof error?.details === "string" && error.details ? ` (${error.details.slice(0, 140)})` : "";
     return `Unable to reach Supabase over HTTPS${details}. Verify SUPABASE_URL, network/DNS connectivity, and SSL certificates.`;
@@ -352,7 +379,16 @@ function resolveValidatedSupabaseUrl() {
   }
 }
 function isSupabaseConfigured() {
-  return Boolean(resolveValidatedSupabaseUrl() && cleanEnvVal(process.env.SUPABASE_SERVICE_ROLE_KEY));
+  const key = cleanEnvVal(process.env.SUPABASE_SERVICE_ROLE_KEY);
+  return Boolean(resolveValidatedSupabaseUrl() && key && !detectInvalidServiceKeyReason(key));
+}
+function getSupabaseKeyMisconfiguration() {
+  const url = resolveValidatedSupabaseUrl();
+  if (!url) {
+    return "SUPABASE_URL is missing or invalid (must be https://<project-ref>.supabase.co).";
+  }
+  const key = cleanEnvVal(process.env.SUPABASE_SERVICE_ROLE_KEY);
+  return detectInvalidServiceKeyReason(key);
 }
 function isRelationalTablesActive() {
   return relationalTablesActive;
@@ -363,7 +399,7 @@ function getSupabaseAdminClient() {
   }
   const supabaseUrl = resolveValidatedSupabaseUrl();
   const serviceRoleKey = cleanEnvVal(process.env.SUPABASE_SERVICE_ROLE_KEY);
-  if (!supabaseUrl || !serviceRoleKey) {
+  if (!supabaseUrl || !serviceRoleKey || detectInvalidServiceKeyReason(serviceRoleKey)) {
     return null;
   }
   adminClient = createClient(supabaseUrl, serviceRoleKey, {
@@ -1275,7 +1311,7 @@ async function initDatabase() {
         Object.assign(db, defaults);
       }
       supabaseBackendActive = false;
-      lastSupabaseError = result.error || (isSupabaseConfigured() ? "Could not connect to Supabase PostgreSQL." : "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not configured on the server.");
+      lastSupabaseError = result.error || getSupabaseKeyMisconfiguration() || (isSupabaseConfigured() ? "Could not connect to Supabase PostgreSQL." : "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not configured on the server.");
     }
     applyUpgradeDefaults(defaults);
     dbInitialized = true;
@@ -1553,11 +1589,11 @@ try {
 } catch {
 }
 function cleanServerEnv(raw) {
-  const trimmed = (raw || "").trim();
-  if (trimmed.length >= 2 && (trimmed.startsWith('"') && trimmed.endsWith('"') || trimmed.startsWith("'") && trimmed.endsWith("'"))) {
-    return trimmed.slice(1, -1).trim();
+  let val = (raw || "").replace(/[\r\n]+/g, "").trim();
+  if (val.length >= 2 && (val.startsWith('"') && val.endsWith('"') || val.startsWith("'") && val.endsWith("'"))) {
+    val = val.slice(1, -1).trim();
   }
-  return trimmed;
+  return val;
 }
 var IS_VERCEL = process.env.VERCEL === "1";
 var ADMIN_TOKEN_TTL_MS = 1e3 * 60 * 60 * 4;
@@ -1861,6 +1897,34 @@ async function fetchTelegramApi(url, init) {
     }
   }
   throw lastErr;
+}
+async function callTelegramBotMethod(botToken, method, payload) {
+  try {
+    const res = await fetchTelegramApi(
+      `https://api.telegram.org/bot${encodeURIComponent(botToken)}/${method}`,
+      payload ? {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      } : { method: "GET" }
+    );
+    const parsed = await res.json().catch(() => null);
+    if (!res.ok || !parsed?.ok) {
+      return {
+        ok: false,
+        description: parsed?.description,
+        error: parsed?.description || `Telegram API HTTP ${res.status}`
+      };
+    }
+    return { ok: true, result: parsed.result };
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : "Unknown error";
+    const causeCode = err && typeof err === "object" && "cause" in err && err.cause && typeof err.cause === "object" ? String(err.cause.code || "") : "";
+    return {
+      ok: false,
+      error: /fetch failed/i.test(rawMsg) ? `Cannot reach api.telegram.org${causeCode ? ` (${causeCode})` : ""}. Check network/DNS or outbound HTTPS.` : rawMsg
+    };
+  }
 }
 async function sendTelegramBotAlertDetailed(params) {
   const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
@@ -2626,6 +2690,7 @@ function createApiApp() {
     const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
     if (!botToken) {
       res.status(503).json({
+        code: "TELEGRAM_BOT_TOKEN_MISSING",
         error: "Telegram Mini App signature verification requires TELEGRAM_BOT_TOKEN on server."
       });
       return;
@@ -4253,6 +4318,135 @@ function createApiApp() {
     await persistDb(["adminLogs"]);
     res.json({ ...result, auditEntry });
   });
+  app2.get("/api/admin/telegram/status", requireSuperAdminBearer, async (req, res) => {
+    const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
+    const webhookSecret = cleanServerEnv(process.env.TELEGRAM_WEBHOOK_SECRET);
+    const origin = resolvePublicAppOrigin(req);
+    const httpsOrigin = origin.startsWith("https://") ? origin : null;
+    const suggestedWebhookUrl = `${origin}/api/telegram/webhook`;
+    const superAdminChatId = (db.systemSettings.superAdminTelegramChatId || "").trim();
+    let botApiReachable = false;
+    let botInfo = null;
+    let webhookInfo = null;
+    let botApiError = null;
+    if (botToken) {
+      const [meRes, whRes] = await Promise.all([
+        callTelegramBotMethod(botToken, "getMe"),
+        callTelegramBotMethod(botToken, "getWebhookInfo")
+      ]);
+      if (meRes.ok && meRes.result) {
+        botApiReachable = true;
+        botInfo = {
+          id: meRes.result.id,
+          username: meRes.result.username,
+          firstName: meRes.result.first_name
+        };
+      } else {
+        botApiError = meRes.error || "Could not reach Telegram Bot API.";
+      }
+      if (whRes.ok && whRes.result) {
+        webhookInfo = {
+          url: whRes.result.url || "",
+          hasCustomCertificate: Boolean(whRes.result.has_custom_certificate),
+          pendingUpdateCount: Number(whRes.result.pending_update_count || 0),
+          lastErrorMessage: whRes.result.last_error_message || void 0
+        };
+      }
+    }
+    res.json({
+      ok: true,
+      botTokenConfigured: Boolean(botToken),
+      botTokenFormatOk: /^\d{6,15}:[A-Za-z0-9_-]{20,}$/.test(botToken),
+      webhookSecretConfigured: Boolean(webhookSecret),
+      superAdminChatConfigured: isValidTelegramChatId(superAdminChatId),
+      httpsAppReady: Boolean(httpsOrigin),
+      suggestedWebhookUrl,
+      botApiReachable,
+      botApiError,
+      botInfo,
+      webhookInfo
+    });
+  });
+  app2.post("/api/admin/telegram/set-webhook", requireSuperAdminBearer, async (req, res) => {
+    const session = req.adminSession;
+    const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
+    if (!botToken) {
+      res.status(400).json({ error: "TELEGRAM_BOT_TOKEN is not configured on the server." });
+      return;
+    }
+    const origin = resolvePublicAppOrigin(req);
+    if (!origin.startsWith("https://")) {
+      res.status(400).json({
+        error: `Telegram requires an HTTPS webhook URL. Current resolved origin is "${origin}". Set VITE_APP_URL=https://... or open from your HTTPS Vercel/production domain.`
+      });
+      return;
+    }
+    const webhookUrl = `${origin}/api/telegram/webhook`;
+    const webhookSecret = cleanServerEnv(process.env.TELEGRAM_WEBHOOK_SECRET);
+    const setRes = await callTelegramBotMethod(botToken, "setWebhook", {
+      url: webhookUrl,
+      ...webhookSecret ? { secret_token: webhookSecret } : {},
+      allowed_updates: ["message", "callback_query"],
+      drop_pending_updates: false
+    });
+    if (!setRes.ok) {
+      res.status(502).json({ error: setRes.error || "Telegram setWebhook failed." });
+      return;
+    }
+    await callTelegramBotMethod(botToken, "setMyCommands", {
+      commands: [
+        { command: "start", description: "Open SUPER MINI SHOP / \u1794\u17BE\u1780\u1780\u1798\u17D2\u1798\u179C\u17B7\u1792\u17B8\u17A0\u17B6\u1784" },
+        { command: "myshop", description: "Manage my shop / \u1782\u17D2\u179A\u1794\u17CB\u1782\u17D2\u179A\u1784\u17A0\u17B6\u1784\u179A\u1794\u179F\u17CB\u1781\u17D2\u1789\u17BB\u17C6" },
+        { command: "help", description: "Bot guide & support / \u1787\u17C6\u1793\u17BD\u1799\u1780\u17B6\u179A\u1794\u17D2\u179A\u17BE\u1794\u17D2\u179A\u17B6\u179F\u17CB" }
+      ]
+    });
+    const auditEntry = appendAdminAudit({
+      actorName: session.actorName,
+      action: "TELEGRAM_SET_WEBHOOK",
+      targetType: "telegram_bot",
+      targetId: "webhook",
+      details: `Registered Telegram webhook -> ${webhookUrl}`,
+      severity: "info"
+    });
+    await persistDb(["adminLogs"]);
+    res.json({ ok: true, webhookUrl, auditEntry });
+  });
+  app2.post("/api/admin/telegram/test", requireSuperAdminBearer, async (req, res) => {
+    const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
+    if (!botToken) {
+      res.status(400).json({ error: "TELEGRAM_BOT_TOKEN is not configured on the server." });
+      return;
+    }
+    const chatId = (db.systemSettings.superAdminTelegramChatId || "").trim();
+    if (!isValidTelegramChatId(chatId)) {
+      res.status(400).json({
+        error: "Configure a valid numeric Super Admin Telegram Chat ID first (then send /start to your bot)."
+      });
+      return;
+    }
+    const origin = resolvePublicAppOrigin(req);
+    const httpsOrigin = origin.startsWith("https://") ? origin : null;
+    const sendRes = await sendTelegramBotAlertDetailed({
+      chatId,
+      text: [
+        "\u2705 SUPER MINI SHOP \xB7 Telegram Bot Test Successful!",
+        `\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501`,
+        `\u{1F916} Bot Handle: ${db.systemSettings.botUsername || "@SuperMiniShopBot"}`,
+        `\u{1F5C4}\uFE0F Storage: Supabase PostgreSQL (${db.shops.length} shops, ${db.orders.length} orders)`,
+        `\u{1F310} App URL: ${origin}`
+      ].join("\n"),
+      replyMarkup: httpsOrigin ? {
+        inline_keyboard: [
+          [{ text: "\u{1F6E1}\uFE0F Open Super Admin", web_app: { url: `${httpsOrigin}/#/admin` } }]
+        ]
+      } : void 0
+    });
+    if (!sendRes.ok) {
+      res.status(502).json({ error: sendRes.error || "Failed to deliver Telegram test message." });
+      return;
+    }
+    res.json({ ok: true });
+  });
   app2.post("/api/telegram/webhook", async (req, res) => {
     const expectedSecret = cleanServerEnv(process.env.TELEGRAM_WEBHOOK_SECRET);
     const headerSecret = String(req.headers["x-telegram-bot-api-secret-token"] || "").trim();
@@ -4261,20 +4455,148 @@ function createApiApp() {
       return;
     }
     const update = req.body || {};
+    const botToken = cleanServerEnv(process.env.TELEGRAM_BOT_TOKEN);
+    const origin = resolvePublicAppOrigin(req);
+    const httpsOrigin = origin.startsWith("https://") ? origin : null;
+    if (update.callback_query?.id) {
+      if (botToken) {
+        await callTelegramBotMethod(botToken, "answerCallbackQuery", {
+          callback_query_id: update.callback_query.id
+        });
+      }
+      const cbChatId = update.callback_query.message?.chat?.id !== void 0 ? String(update.callback_query.message.chat.id).trim() : update.callback_query.from?.id !== void 0 ? String(update.callback_query.from.id).trim() : "";
+      if (isValidTelegramChatId(cbChatId) && update.callback_query.data === "help") {
+        await sendTelegramBotAlertDetailed({
+          chatId: cbChatId,
+          text: [
+            "\u{1F4D8} \u1787\u17C6\u1793\u17BD\u1799 SUPER MINI SHOP Bot",
+            "\u2022 /start \u2014 \u1794\u17BE\u1780\u1780\u1798\u17D2\u1798\u179C\u17B7\u1792\u17B8\u1794\u1784\u17D2\u1780\u17BE\u178F \u17AC\u1782\u17D2\u179A\u1794\u17CB\u1782\u17D2\u179A\u1784\u17A0\u17B6\u1784",
+            "\u2022 /myshop \u2014 \u1798\u17BE\u179B\u1796\u17D0\u178F\u17CC\u1798\u17B6\u1793\u17A0\u17B6\u1784 \u1793\u17B7\u1784\u1794\u17BE\u1780\u1795\u17D2\u1791\u17B6\u17C6\u1784\u1782\u17D2\u179A\u1794\u17CB\u1782\u17D2\u179A\u1784",
+            "\u2022 \u179A\u17B6\u179B\u17CB\u1780\u17B6\u179A\u1794\u1789\u17D2\u1787\u17B6\u1791\u17B7\u1789\u1790\u17D2\u1798\u17B8 \u1793\u17B9\u1784\u1795\u17D2\u1789\u17BE\u179F\u17B6\u179A\u1787\u17BC\u1793\u178A\u17C6\u178E\u17B9\u1784\u1798\u1780\u1791\u17B8\u1793\u17C1\u17C7\u1797\u17D2\u179B\u17B6\u1798\u17D7!"
+          ].join("\n")
+        });
+      }
+      res.json({ ok: true });
+      return;
+    }
     const messageText = typeof update?.message?.text === "string" ? update.message.text.trim() : "";
     const chatIdRaw = update?.message?.chat?.id !== void 0 ? String(update.message.chat.id).trim() : "";
-    if (isValidTelegramChatId(chatIdRaw) && messageText.startsWith("/start")) {
-      const origin = resolvePublicAppOrigin(req);
-      const httpsOrigin = origin.startsWith("https://") ? origin : null;
+    if (!isValidTelegramChatId(chatIdRaw)) {
+      res.json({ ok: true });
+      return;
+    }
+    const senderId = update?.message?.from?.id !== void 0 ? String(update.message.from.id).trim() : chatIdRaw;
+    const senderUsername = (update?.message?.from?.username || "").replace(/^@/, "").toLowerCase();
+    const ownerProfile = db.profiles.find(
+      (p) => p.telegramUserId === senderId || p.telegramUserId === chatIdRaw || senderUsername && p.username.toLowerCase() === senderUsername
+    );
+    const ownerShop = ownerProfile ? db.shops.find((s) => s.ownerId === ownerProfile.id) : void 0;
+    const cmd = messageText.split(/\s+/)[0]?.toLowerCase() || "";
+    if (cmd.startsWith("/help") || /^help$/i.test(messageText)) {
+      const supportHandle = db.systemSettings.superAdminTelegramHandle || "";
       const result = await sendTelegramBotAlertDetailed({
         chatId: chatIdRaw,
-        text: httpsOrigin ? "\u{1F6CD}\uFE0F \u179F\u17BC\u1798\u179F\u17D2\u179C\u17B6\u1782\u1798\u1793\u17CD\u1798\u1780\u1780\u17B6\u1793\u17CB SUPER MINI SHOP!\n\u1785\u17BB\u1785\u1794\u17CA\u17BC\u178F\u17BB\u1784\u1781\u17B6\u1784\u1780\u17D2\u179A\u17C4\u1798\u178A\u17BE\u1798\u17D2\u1794\u17B8\u1794\u1784\u17D2\u1780\u17BE\u178F \u17AC\u1782\u17D2\u179A\u1794\u17CB\u1782\u17D2\u179A\u1784\u17A0\u17B6\u1784\u179A\u1794\u179F\u17CB\u17A2\u17D2\u1793\u1780\u17D6" : `\u{1F6CD}\uFE0F Welcome to SUPER MINI SHOP!
-Open app: ${origin}`,
+        text: [
+          "\u{1F4D8} \u1787\u17C6\u1793\u17BD\u1799 SUPER MINI SHOP Bot \xB7 Help",
+          "\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501",
+          "1\uFE0F\u20E3 \u1785\u17BB\u1785\u1794\u17CA\u17BC\u178F\u17BB\u1784\u1781\u17B6\u1784\u1780\u17D2\u179A\u17C4\u1798\u178A\u17BE\u1798\u17D2\u1794\u17B8\u1794\u1784\u17D2\u1780\u17BE\u178F\u17A0\u17B6\u1784\u1780\u17D2\u1793\u17BB\u1784 \u17E1\u17E0 \u179C\u17B7\u1793\u17B6\u1791\u17B8 (1 Telegram = 1 Shop)",
+          "2\uFE0F\u20E3 \u1794\u17D2\u179A\u17BE /myshop \u178A\u17BE\u1798\u17D2\u1794\u17B8\u1794\u17BE\u1780\u1795\u17D2\u1791\u17B6\u17C6\u1784\u1782\u17D2\u179A\u1794\u17CB\u1782\u17D2\u179A\u1784\u17A0\u17B6\u1784 \u1793\u17B7\u1784\u178F\u17C6\u178E\u179B\u1780\u17CB\u179A\u1794\u179F\u17CB\u17A2\u17D2\u1793\u1780",
+          "3\uFE0F\u20E3 \u1796\u17C1\u179B\u17A2\u178F\u17B7\u1790\u17B7\u1787\u1793\u1794\u1789\u17D2\u1787\u17B6\u1791\u17B7\u1789 \u17AC\u1795\u17D2\u1789\u17BE\u179C\u17B7\u1780\u17D2\u1780\u1799\u1794\u178F\u17D2\u179A QR Bot \u1793\u17B9\u1784\u1795\u17D2\u1789\u17BE\u179F\u17B6\u179A\u1794\u17D2\u179A\u17B6\u1794\u17CB\u1797\u17D2\u179B\u17B6\u1798\u17D7",
+          supportHandle ? `\u{1F4AC} \u1791\u17B6\u1780\u17CB\u1791\u1784 Admin: ${supportHandle}` : ""
+        ].filter(Boolean).join("\n"),
         replyMarkup: httpsOrigin ? {
           inline_keyboard: [
-            [{ text: "\u{1F680} \u1794\u17BE\u1780 SUPER MINI SHOP", web_app: { url: httpsOrigin } }]
+            [
+              {
+                text: ownerShop ? "\u{1F3EA} \u1794\u17BE\u1780\u1795\u17D2\u1791\u17B6\u17C6\u1784\u1782\u17D2\u179A\u1794\u17CB\u1782\u17D2\u179A\u1784\u17A0\u17B6\u1784" : "\u{1F680} \u1794\u1784\u17D2\u1780\u17BE\u178F\u17A0\u17B6\u1784\u179A\u1794\u179F\u17CB\u1781\u17D2\u1789\u17BB\u17C6",
+                web_app: { url: ownerShop ? `${httpsOrigin}/#/owner` : `${httpsOrigin}/#/onboarding` }
+              }
+            ]
           ]
         } : void 0
+      });
+      res.json({ ok: result.ok, ...result.error ? { error: result.error } : {} });
+      return;
+    }
+    if (cmd.startsWith("/myshop") || cmd.startsWith("/orders")) {
+      if (ownerShop) {
+        const shopOrdersCount = db.orders.filter((o) => o.shopId === ownerShop.id).length;
+        const pendingOrdersCount = db.orders.filter(
+          (o) => o.shopId === ownerShop.id && o.status === "Pending"
+        ).length;
+        const storefrontUrl = `${origin}/#/shop/${ownerShop.slug}`;
+        const ownerAdminUrl = `${origin}/#/owner`;
+        const result2 = await sendTelegramBotAlertDetailed({
+          chatId: chatIdRaw,
+          text: [
+            `\u{1F3EA} ${ownerShop.name.km} (${ownerShop.name.en})`,
+            `\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501`,
+            `\u{1F517} \u178F\u17C6\u178E\u17A0\u17B6\u1784: ${storefrontUrl}`,
+            `\u{1F4CA} \u1780\u17B6\u179A\u1794\u1789\u17D2\u1787\u17B6\u1791\u17B7\u1789\u179F\u179A\u17BB\u1794: ${shopOrdersCount} (\u179A\u1784\u17CB\u1785\u17B6\u17C6: ${pendingOrdersCount})`,
+            `\u{1F7E2} \u179F\u17D2\u1790\u17B6\u1793\u1797\u17B6\u1796: ${ownerShop.status === "active" ? "\u1780\u17C6\u1796\u17BB\u1784\u1794\u17BE\u1780\u179B\u1780\u17CB \xB7 Active" : "\u1794\u17B6\u1793\u1795\u17D2\u17A2\u17B6\u1780 \xB7 Disabled"}`
+          ].join("\n"),
+          replyMarkup: httpsOrigin ? {
+            inline_keyboard: [
+              [{ text: "\u{1F4E6} Open Shop Admin / \u1782\u17D2\u179A\u1794\u17CB\u1782\u17D2\u179A\u1784\u17A0\u17B6\u1784", web_app: { url: `${httpsOrigin}/#/owner` } }],
+              [{ text: "\u{1F6CD}\uFE0F Open Storefront / \u1798\u17BE\u179B\u17A0\u17B6\u1784", web_app: { url: `${httpsOrigin}/#/shop/${ownerShop.slug}` } }]
+            ]
+          } : {
+            inline_keyboard: [[{ text: "\u{1F4E6} Open Shop Admin", url: ownerAdminUrl }]]
+          }
+        });
+        res.json({ ok: result2.ok, ...result2.error ? { error: result2.error } : {} });
+        return;
+      }
+      const result = await sendTelegramBotAlertDetailed({
+        chatId: chatIdRaw,
+        text: httpsOrigin ? "\u{1F6CD}\uFE0F \u17A2\u17D2\u1793\u1780\u1798\u17B7\u1793\u1791\u17B6\u1793\u17CB\u1798\u17B6\u1793\u17A0\u17B6\u1784\u1793\u17C5\u17A1\u17BE\u1799\u1791\u17C1!\n\u1785\u17BB\u1785\u1794\u17CA\u17BC\u178F\u17BB\u1784\u1781\u17B6\u1784\u1780\u17D2\u179A\u17C4\u1798\u178A\u17BE\u1798\u17D2\u1794\u17B8\u1794\u1784\u17D2\u1780\u17BE\u178F\u17A0\u17B6\u1784\u179A\u1794\u179F\u17CB\u17A2\u17D2\u1793\u1780\u178A\u17C4\u1799\u17A5\u178F\u1782\u17B7\u178F\u1790\u17D2\u179B\u17C3\u17D6" : `\u{1F6CD}\uFE0F You don't have a shop yet. Create one here: ${origin}/#/onboarding`,
+        replyMarkup: httpsOrigin ? {
+          inline_keyboard: [
+            [{ text: "\u{1F680} \u1794\u1784\u17D2\u1780\u17BE\u178F\u17A0\u17B6\u1784\u17A5\u17A1\u17BC\u179C\u1793\u17C1\u17C7 \xB7 Create Shop", web_app: { url: `${httpsOrigin}/#/onboarding` } }]
+          ]
+        } : void 0
+      });
+      res.json({ ok: result.ok, ...result.error ? { error: result.error } : {} });
+      return;
+    }
+    if (cmd.startsWith("/start")) {
+      const startParam = messageText.slice(cmd.length).trim();
+      const targetShopSlug = startParam.startsWith("shop_") ? startParam.slice("shop_".length) : "";
+      const linkedShop = targetShopSlug ? db.shops.find((s) => s.slug.toLowerCase() === targetShopSlug.toLowerCase()) : void 0;
+      if (linkedShop && httpsOrigin) {
+        const result2 = await sendTelegramBotAlertDetailed({
+          chatId: chatIdRaw,
+          text: `\u{1F6CD}\uFE0F \u179F\u17BC\u1798\u179F\u17D2\u179C\u17B6\u1782\u1798\u1793\u17CD\u1798\u1780\u1780\u17B6\u1793\u17CB ${linkedShop.name.km} (${linkedShop.name.en})!
+\u1785\u17BB\u1785\u1794\u17CA\u17BC\u178F\u17BB\u1784\u1781\u17B6\u1784\u1780\u17D2\u179A\u17C4\u1798\u178A\u17BE\u1798\u17D2\u1794\u17B8\u1798\u17BE\u179B\u1791\u17C6\u1793\u17B7\u1789 \u1793\u17B7\u1784\u1794\u1789\u17D2\u1787\u17B6\u1791\u17B7\u1789\u17D6`,
+          replyMarkup: {
+            inline_keyboard: [
+              [{ text: `\u{1F6CD}\uFE0F \u1794\u17BE\u1780\u17A0\u17B6\u1784 ${linkedShop.name.en}`, web_app: { url: `${httpsOrigin}/#/shop/${linkedShop.slug}` } }]
+            ]
+          }
+        });
+        res.json({ ok: result2.ok, ...result2.error ? { error: result2.error } : {} });
+        return;
+      }
+      const replyMarkup = httpsOrigin ? ownerShop ? {
+        inline_keyboard: [
+          [{ text: "\u{1F4E6} \u1794\u17BE\u1780\u1795\u17D2\u1791\u17B6\u17C6\u1784\u1782\u17D2\u179A\u1794\u17CB\u1782\u17D2\u179A\u1784\u17A0\u17B6\u1784 \xB7 Shop Admin", web_app: { url: `${httpsOrigin}/#/owner` } }],
+          [{ text: "\u{1F6CD}\uFE0F \u1798\u17BE\u179B\u17A0\u17B6\u1784\u179A\u1794\u179F\u17CB\u1781\u17D2\u1789\u17BB\u17C6 \xB7 Storefront", web_app: { url: `${httpsOrigin}/#/shop/${ownerShop.slug}` } }],
+          [{ text: "\u2139\uFE0F \u1787\u17C6\u1793\u17BD\u1799 \xB7 Help", callback_data: "help" }]
+        ]
+      } : {
+        inline_keyboard: [
+          [{ text: "\u{1F680} \u1794\u17BE\u1780 SUPER MINI SHOP \xB7 Create Shop", web_app: { url: `${httpsOrigin}/#/onboarding` } }],
+          [{ text: "\u2139\uFE0F \u1787\u17C6\u1793\u17BD\u1799 \xB7 Help", callback_data: "help" }]
+        ]
+      } : void 0;
+      const result = await sendTelegramBotAlertDetailed({
+        chatId: chatIdRaw,
+        text: ownerShop ? `\u{1F44B} \u179F\u17BC\u1798\u179F\u17D2\u179C\u17B6\u1782\u1798\u1793\u17CD\u1780\u17B6\u179A\u178F\u17D2\u179A\u17A1\u1794\u17CB\u1798\u1780\u179C\u17B7\u1789, ${ownerProfile?.firstName || "Merchant"}!
+\u{1F3EA} \u17A0\u17B6\u1784\u179A\u1794\u179F\u17CB\u17A2\u17D2\u1793\u1780\u17D6 ${ownerShop.name.km} (/${ownerShop.slug})
+\u1785\u17BB\u1785\u1794\u17CA\u17BC\u178F\u17BB\u1784\u1781\u17B6\u1784\u1780\u17D2\u179A\u17C4\u1798\u178A\u17BE\u1798\u17D2\u1794\u17B8\u1782\u17D2\u179A\u1794\u17CB\u1782\u17D2\u179A\u1784\u17A0\u17B6\u1784 \u17AC\u1798\u17BE\u179B\u1780\u17B6\u179A\u1794\u1789\u17D2\u1787\u17B6\u1791\u17B7\u1789\u17D6` : httpsOrigin ? `\u{1F6CD}\uFE0F \u179F\u17BC\u1798\u179F\u17D2\u179C\u17B6\u1782\u1798\u1793\u17CD\u1798\u1780\u1780\u17B6\u1793\u17CB SUPER MINI SHOP!
+Telegram ID \u179A\u1794\u179F\u17CB\u17A2\u17D2\u1793\u1780\u1782\u17BA ${chatIdRaw}\u17D4 \u1785\u17BB\u1785\u1794\u17CA\u17BC\u178F\u17BB\u1784\u1781\u17B6\u1784\u1780\u17D2\u179A\u17C4\u1798\u178A\u17BE\u1798\u17D2\u1794\u17B8\u1794\u1784\u17D2\u1780\u17BE\u178F\u17A0\u17B6\u1784\u17A2\u1793\u17A1\u17B6\u1789\u179A\u1794\u179F\u17CB\u17A2\u17D2\u1793\u1780\u1797\u17D2\u179B\u17B6\u1798\u17D7\u17D6` : `\u{1F6CD}\uFE0F Welcome to SUPER MINI SHOP!
+Open app: ${origin}`,
+        replyMarkup
       });
       res.json({ ok: result.ok, ...result.error ? { error: result.error } : {} });
       return;

@@ -107,14 +107,59 @@ export const OwnerDashboardView: React.FC = () => {
   const [authError, setAuthError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
 
-  const tgWebAppInitData = useMemo(() => {
+  const [tgWebAppInitData, setTgWebAppInitData] = useState<string>(() => {
     const tg = (
       window as Window & {
         Telegram?: {WebApp?: {initData?: string}};
       }
     ).Telegram?.WebApp;
     return tg?.initData || '';
+  });
+  const autoTgLoginTriedRef = React.useRef(false);
+
+  useEffect(() => {
+    const tg = (
+      window as Window & {
+        Telegram?: {WebApp?: {ready?: () => void; expand?: () => void; initData?: string}};
+      }
+    ).Telegram?.WebApp;
+    tg?.ready?.();
+    tg?.expand?.();
+
+    const syncInitData = () => {
+      const current = (
+        window as Window & {
+          Telegram?: {WebApp?: {initData?: string}};
+        }
+      ).Telegram?.WebApp?.initData;
+      if (current) {
+        setTgWebAppInitData(current);
+      }
+      return current || '';
+    };
+
+    const immediate = syncInitData();
+    if (immediate) return;
+    const timers = [
+      window.setTimeout(syncInitData, 200),
+      window.setTimeout(syncInitData, 650),
+    ];
+    return () => timers.forEach((id) => window.clearTimeout(id));
   }, []);
+
+  useEffect(() => {
+    if (ownerVerified && currentOwnerShop) return;
+    if (!tgWebAppInitData || autoTgLoginTriedRef.current) return;
+    autoTgLoginTriedRef.current = true;
+    setAuthLoading(true);
+    void authenticateTelegramWebApp(tgWebAppInitData, {checkOnly: true})
+      .then((res) => {
+        if (!res.ok && res.code !== 'TELEGRAM_BOT_TOKEN_MISSING' && res.error) {
+          setAuthError(res.error);
+        }
+      })
+      .finally(() => setAuthLoading(false));
+  }, [tgWebAppInitData, ownerVerified, currentOwnerShop, authenticateTelegramWebApp]);
 
   useEffect(() => {
     if (ownerInitialTab) {

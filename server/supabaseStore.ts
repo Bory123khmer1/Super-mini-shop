@@ -65,19 +65,48 @@ function isMissingTableError(error: unknown): boolean {
 }
 
 function cleanEnvVal(raw: string | undefined): string {
-  const trimmed = (raw || '').trim();
+  let val = (raw || '').replace(/[\r\n]+/g, '').trim();
   if (
-    trimmed.length >= 2 &&
-    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+    val.length >= 2 &&
+    ((val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'")))
   ) {
-    return trimmed.slice(1, -1).trim();
+    val = val.slice(1, -1).trim();
   }
-  return trimmed;
+  if (/^Bearer\s+/i.test(val)) {
+    val = val.replace(/^Bearer\s+/i, '').trim();
+  }
+  return val;
+}
+
+function detectInvalidServiceKeyReason(key: string): string | null {
+  if (!key) return 'SUPABASE_SERVICE_ROLE_KEY is missing.';
+  if (/^(your_|placeholder|example|replace_)/i.test(key)) {
+    return 'SUPABASE_SERVICE_ROLE_KEY is still set to a placeholder value.';
+  }
+  if (key.startsWith('sb_publishable_')) {
+    return 'SUPABASE_SERVICE_ROLE_KEY is using a publishable key instead of a service_role / sb_secret_ key.';
+  }
+  const parts = key.split('.');
+  if (parts.length === 3 && key.startsWith('eyJ')) {
+    try {
+      const payloadJson = Buffer.from(parts[1], 'base64url').toString('utf8');
+      const parsed = JSON.parse(payloadJson) as {role?: string};
+      if (parsed.role === 'anon') {
+        return 'SUPABASE_SERVICE_ROLE_KEY is currently an "anon" JWT key. Replace it with your Supabase "service_role" (or "sb_secret_...") key.';
+      }
+    } catch {
+      // Ignore malformed JWT inspection; Supabase client will validate directly
+    }
+  }
+  return null;
 }
 
 function formatSupabaseConnectionError(error: {message?: string; details?: string}): string {
   const msg = String(error?.message || 'Supabase connection failed.');
+  if (/invalid api key/i.test(msg)) {
+    return 'Supabase rejected SUPABASE_SERVICE_ROLE_KEY ("Invalid API key"). Verify SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY belong to the same project, use the secret/service_role key (not anon), and have no quotes or line breaks.';
+  }
   if (/fetch failed/i.test(msg)) {
     const details = typeof error?.details === 'string' && error.details ? ` (${error.details.slice(0, 140)})` : '';
     return `Unable to reach Supabase over HTTPS${details}. Verify SUPABASE_URL, network/DNS connectivity, and SSL certificates.`;
@@ -108,7 +137,17 @@ function resolveValidatedSupabaseUrl(): string | null {
 }
 
 export function isSupabaseConfigured(): boolean {
-  return Boolean(resolveValidatedSupabaseUrl() && cleanEnvVal(process.env.SUPABASE_SERVICE_ROLE_KEY));
+  const key = cleanEnvVal(process.env.SUPABASE_SERVICE_ROLE_KEY);
+  return Boolean(resolveValidatedSupabaseUrl() && key && !detectInvalidServiceKeyReason(key));
+}
+
+export function getSupabaseKeyMisconfiguration(): string | null {
+  const url = resolveValidatedSupabaseUrl();
+  if (!url) {
+    return 'SUPABASE_URL is missing or invalid (must be https://<project-ref>.supabase.co).';
+  }
+  const key = cleanEnvVal(process.env.SUPABASE_SERVICE_ROLE_KEY);
+  return detectInvalidServiceKeyReason(key);
 }
 
 export function isRelationalTablesActive(): boolean {
@@ -123,7 +162,7 @@ export function getSupabaseAdminClient(): SupabaseClient | null {
   const supabaseUrl = resolveValidatedSupabaseUrl();
   const serviceRoleKey = cleanEnvVal(process.env.SUPABASE_SERVICE_ROLE_KEY);
 
-  if (!supabaseUrl || !serviceRoleKey) {
+  if (!supabaseUrl || !serviceRoleKey || detectInvalidServiceKeyReason(serviceRoleKey)) {
     return null;
   }
 

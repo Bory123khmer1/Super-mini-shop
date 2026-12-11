@@ -2,7 +2,7 @@
 // Serves active shop storefronts and rate-limited public order tracking without exposing private PII.
 
 import {serve} from 'https://deno.land/std@0.208.0/http/server.ts';
-import {createClient} from 'https://esm.sh/@supabase/supabase-js@2.45.0';
+import {createClient} from 'https://esm.sh/@supabase/supabase-js@2.49.1';
 
 const RATE_WINDOW_MS = 60_000;
 const MAX_TRACK_REQUESTS = 20;

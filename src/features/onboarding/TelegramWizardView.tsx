@@ -196,25 +196,19 @@ export const TelegramWizardView: React.FC = () => {
   useEffect(() => {
     if (ownerVerified && currentOwnerShop) return;
 
-    const syncDetected = () => {
-      const detected = readTelegramContextFromBrowser();
-      if (detected) {
-        setPulledTgUser((prev) => prev || detected);
+    const tgWebApp = (
+      window as Window & {
+        Telegram?: {WebApp?: {ready?: () => void; expand?: () => void}};
       }
-      return detected;
-    };
+    ).Telegram?.WebApp;
+    tgWebApp?.ready?.();
+    tgWebApp?.expand?.();
 
-    const initial = syncDetected();
-    const timers = [
-      window.setTimeout(syncDetected, 200),
-      window.setTimeout(syncDetected, 650),
-      window.setTimeout(syncDetected, 1300),
-    ];
-
-    if (!autoCheckRanRef.current && initial?.initData) {
+    const maybeRunAutoCheck = (initData?: string) => {
+      if (!initData || autoCheckRanRef.current) return;
       autoCheckRanRef.current = true;
       setCheckingTelegram(true);
-      void authenticateTelegramWebApp(initial.initData, {checkOnly: true})
+      void authenticateTelegramWebApp(initData, {checkOnly: true})
         .then((res) => {
           if (res.ok && res.alreadyBound && res.shop) {
             setCreatedShop(res.shop);
@@ -224,12 +218,33 @@ export const TelegramWizardView: React.FC = () => {
               username: res.user.username || `tg_${res.user.id}`,
               firstName: res.user.firstName,
               lastName: res.user.lastName,
-              initData: initial.initData,
+              initData,
             });
+          } else if (!res.ok && res.error && res.code !== 'TELEGRAM_BOT_TOKEN_MISSING') {
+            setErrorMsg(res.error);
           }
         })
         .finally(() => setCheckingTelegram(false));
-    }
+    };
+
+    const syncDetected = () => {
+      const detected = readTelegramContextFromBrowser();
+      if (detected) {
+        setPulledTgUser((prev) => {
+          if (!prev) return detected;
+          return !prev.initData && detected.initData ? detected : prev;
+        });
+        maybeRunAutoCheck(detected.initData);
+      }
+      return detected;
+    };
+
+    syncDetected();
+    const timers = [
+      window.setTimeout(syncDetected, 200),
+      window.setTimeout(syncDetected, 650),
+      window.setTimeout(syncDetected, 1300),
+    ];
 
     return () => {
       timers.forEach((id) => window.clearTimeout(id));

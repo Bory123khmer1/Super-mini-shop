@@ -47,6 +47,7 @@ import {
   appendAuditLogToSupabase,
   forceFullSyncToSupabase,
   getStateRecordCounts,
+  getSupabaseKeyMisconfiguration,
   hydrateFromSupabase,
   isRelationalTablesActive,
   isSupabaseConfigured,
@@ -305,6 +306,7 @@ export async function initDatabase(): Promise<void> {
       supabaseBackendActive = false;
       lastSupabaseError =
         result.error ||
+        getSupabaseKeyMisconfiguration() ||
         (isSupabaseConfigured()
           ? 'Could not connect to Supabase PostgreSQL.'
           : 'SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not configured on the server.');

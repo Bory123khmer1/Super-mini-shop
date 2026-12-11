@@ -3,7 +3,11 @@
 // Never exposes TELEGRAM_BOT_TOKEN to the browser.
 
 import {serve} from 'https://deno.land/std@0.208.0/http/server.ts';
-import {createClient} from 'https://esm.sh/@supabase/supabase-js@2.45.0';
+import {createClient} from 'https://esm.sh/@supabase/supabase-js@2.49.1';
+
+function cleanEnv(raw: string | undefined): string {
+  return (raw || '').replace(/[\r\n]+/g, '').trim().replace(/^["']|["']$/g, '').trim();
+}
 
 async function verifyTelegramInitData(initData: string, botToken: string): Promise<Record<string, string> | null> {
   const params = new URLSearchParams(initData);
@@ -39,9 +43,9 @@ async function verifyTelegramInitData(initData: string, botToken: string): Promi
 
   if (computedHex !== hash) return null;
 
-  // Reject stale initData older than 1 hour
+  // Reject stale initData older than 24 hours
   const authDate = Number(params.get('auth_date') || 0);
-  if (Math.floor(Date.now() / 1000) - authDate > 3600) return null;
+  if (!authDate || Math.abs(Math.floor(Date.now() / 1000) - authDate) > 86400) return null;
 
   const out: Record<string, string> = {};
   params.forEach((v, k) => {
@@ -54,9 +58,9 @@ serve(async (req) => {
   if (req.method !== 'POST') {
     return new Response(JSON.stringify({error: 'Method not allowed'}), {status: 405});
   }
-  const botToken = Deno.env.get('TELEGRAM_BOT_TOKEN');
-  const supabaseUrl = Deno.env.get('SUPABASE_URL');
-  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+  const botToken = cleanEnv(Deno.env.get('TELEGRAM_BOT_TOKEN'));
+  const supabaseUrl = cleanEnv(Deno.env.get('SUPABASE_URL'));
+  const serviceRoleKey = cleanEnv(Deno.env.get('SUPABASE_SERVICE_ROLE_KEY'));
   if (!botToken || !supabaseUrl || !serviceRoleKey) {
     return new Response(JSON.stringify({error: 'Server configuration incomplete'}), {status: 500});
   }

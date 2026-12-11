@@ -5,7 +5,11 @@
 // Sends instant, deduplicated Telegram Bot notifications to shop owners using TELEGRAM_BOT_TOKEN.
 
 import {serve} from 'https://deno.land/std@0.208.0/http/server.ts';
-import {createClient} from 'https://esm.sh/@supabase/supabase-js@2.45.0';
+import {createClient} from 'https://esm.sh/@supabase/supabase-js@2.49.1';
+
+function cleanEnv(raw: string | undefined): string {
+  return (raw || '').replace(/[\r\n]+/g, '').trim().replace(/^["']|["']$/g, '').trim();
+}
 
 function safeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
@@ -99,11 +103,11 @@ serve(async (req) => {
     });
   }
 
-  const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
-  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
-  const webhookSecret = Deno.env.get('TELEGRAM_WEBHOOK_SECRET') || '';
-  const botToken = Deno.env.get('TELEGRAM_BOT_TOKEN') || '';
-  const appUrl = Deno.env.get('APP_URL') || Deno.env.get('VITE_APP_URL') || '';
+  const supabaseUrl = cleanEnv(Deno.env.get('SUPABASE_URL'));
+  const serviceRoleKey = cleanEnv(Deno.env.get('SUPABASE_SERVICE_ROLE_KEY'));
+  const webhookSecret = cleanEnv(Deno.env.get('TELEGRAM_WEBHOOK_SECRET'));
+  const botToken = cleanEnv(Deno.env.get('TELEGRAM_BOT_TOKEN'));
+  const appUrl = cleanEnv(Deno.env.get('APP_URL') || Deno.env.get('VITE_APP_URL'));
 
   const headerSecret = req.headers.get('x-webhook-secret') || '';
   const authHeader = req.headers.get('authorization') || '';

@@ -84,6 +84,24 @@ export interface StorageDiagnostics {
   error?: string;
 }
 
+export interface TelegramAdminStatus {
+  botTokenConfigured: boolean;
+  botTokenFormatOk: boolean;
+  webhookSecretConfigured: boolean;
+  superAdminChatConfigured: boolean;
+  httpsAppReady: boolean;
+  suggestedWebhookUrl: string;
+  botApiReachable: boolean;
+  botApiError?: string | null;
+  botInfo?: {id: number; username?: string; firstName?: string} | null;
+  webhookInfo?: {
+    url?: string;
+    hasCustomCertificate?: boolean;
+    pendingUpdateCount?: number;
+    lastErrorMessage?: string;
+  } | null;
+}
+
 async function waitForBackendHealth(maxWaitMs = 2500): Promise<boolean> {
   const deadline = Date.now() + maxWaitMs;
   while (Date.now() < deadline) {
@@ -219,6 +237,8 @@ interface AppContextValue {
   ) => Promise<{
     ok: boolean;
     error?: string;
+    code?: string;
+    status?: number;
     shop?: Shop;
     isNewShop?: boolean;
     alreadyBound?: boolean;
@@ -374,6 +394,10 @@ interface AppContextValue {
   storageStatus: StorageDiagnostics | null;
   refreshStorageStatus: () => Promise<StorageDiagnostics | null>;
   syncAllDataToSupabase: () => Promise<{ok: boolean; error?: string; diagnostics?: StorageDiagnostics}>;
+  telegramAdminStatus: TelegramAdminStatus | null;
+  refreshTelegramAdminStatus: () => Promise<TelegramAdminStatus | null>;
+  registerTelegramWebhookAdmin: () => Promise<{ok: boolean; webhookUrl?: string; error?: string}>;
+  sendTelegramTestAdmin: () => Promise<{ok: boolean; error?: string}>;
   recordAdminAudit: (entry: {
     action: string;
     targetType: string;
@@ -454,6 +478,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
   const [adminBootstrapStatus, setAdminBootstrapStatus] = useState<AdminBootstrapStatus | null>(null);
   const [adminActorName, setAdminActorName] = useState<string>('Super Admin');
   const [storageStatus, setStorageStatus] = useState<StorageDiagnostics | null>(null);
+  const [telegramAdminStatus, setTelegramAdminStatus] = useState<TelegramAdminStatus | null>(null);
 
   const processedIdempotencyKeysRef = useRef<Set<string>>(new Set());
 
@@ -963,6 +988,7 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       isNewShop?: boolean;
       alreadyBound?: boolean;
       user?: {id: string; username?: string; firstName: string; lastName?: string};
+      code?: string;
       error?: string;
     }>('/api/owner/auth/telegram-webapp', {
       method: 'POST',
@@ -975,7 +1001,12 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     });
     const data = result.data;
     if (!result.ok) {
-      return {ok: false, error: data.error || 'Telegram WebApp verification failed.'};
+      return {
+        ok: false,
+        code: data.code,
+        status: result.status,
+        error: data.error || 'Telegram WebApp verification failed.',
+      };
     }
     if (options?.checkOnly && !data.alreadyBound) {
       return {
@@ -1040,6 +1071,13 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
       });
       if (tgRes.ok && tgRes.shop) {
         return {ok: true, shop: tgRes.shop, isNewShop: tgRes.isNewShop ?? true};
+      }
+      // Only fall back to manual auto-create-shop when server has no TELEGRAM_BOT_TOKEN set.
+      // Any other error (e.g. Supabase 503 or expired/invalid signature) should surface directly.
+      if (tgRes.code !== 'TELEGRAM_BOT_TOKEN_MISSING') {
+        const msg = tgRes.error || 'Telegram Mini App verification failed.';
+        pushToast('error', msg);
+        return {ok: false, error: msg};
       }
     }
 
@@ -2343,6 +2381,68 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
     }
   };
 
+  const refreshTelegramAdminStatus = useCallback(async (): Promise<TelegramAdminStatus | null> => {
+    if (!adminAuthenticatedRef.current) return null;
+    try {
+      const res = await fetch('/api/admin/telegram/status', {
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(adminBearerTokenRef.current),
+      });
+      if (!res.ok) return null;
+      const status = (await res.json()) as TelegramAdminStatus;
+      setTelegramAdminStatus(status);
+      return status;
+    } catch {
+      return null;
+    }
+  }, [buildAuthHeaders]);
+
+  const registerTelegramWebhookAdmin: AppContextValue['registerTelegramWebhookAdmin'] = async () => {
+    if (!adminAuthenticatedRef.current) {
+      return {ok: false, error: 'Super Admin verification required.'};
+    }
+    const res = await fetch('/api/admin/telegram/set-webhook', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(adminBearerTokenRef.current, true),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      webhookUrl?: string;
+      auditEntry?: AdminLog;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      const msg = data.error || 'Could not register Telegram webhook.';
+      pushToast('error', msg);
+      return {ok: false, error: msg};
+    }
+    if (data.auditEntry) mergeAdminAuditLogs([data.auditEntry]);
+    await refreshTelegramAdminStatus();
+    pushToast('success', 'Telegram Bot webhook & commands registered!');
+    return {ok: true, webhookUrl: data.webhookUrl};
+  };
+
+  const sendTelegramTestAdmin: AppContextValue['sendTelegramTestAdmin'] = async () => {
+    if (!adminAuthenticatedRef.current) {
+      return {ok: false, error: 'Super Admin verification required.'};
+    }
+    const res = await fetch('/api/admin/telegram/test', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(adminBearerTokenRef.current, true),
+    });
+    const data = (await res.json().catch(() => ({}))) as {ok?: boolean; error?: string};
+    if (!res.ok || !data.ok) {
+      const msg = data.error || 'Failed to send Telegram test message.';
+      pushToast('error', msg);
+      return {ok: false, error: msg};
+    }
+    pushToast('success', 'Telegram test message delivered to Super Admin!');
+    return {ok: true};
+  };
+
   return (
     <AppContext.Provider
       value={{
@@ -2447,6 +2547,10 @@ export const AppProvider: React.FC<{children: React.ReactNode}> = ({children}) =
         storageStatus,
         refreshStorageStatus,
         syncAllDataToSupabase,
+        telegramAdminStatus,
+        refreshTelegramAdminStatus,
+        registerTelegramWebhookAdmin,
+        sendTelegramTestAdmin,
         recordAdminAudit,
         toasts,
         pushToast,

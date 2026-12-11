@@ -2,7 +2,7 @@
 // Enforces 1 Telegram User = 1 Shop and server-side slug uniqueness.
 
 import {serve} from 'https://deno.land/std@0.208.0/http/server.ts';
-import {createClient} from 'https://esm.sh/@supabase/supabase-js@2.45.0';
+import {createClient} from 'https://esm.sh/@supabase/supabase-js@2.49.1';
 
 serve(async (req) => {
   if (req.method !== 'POST') return new Response('Method not allowed', {status: 405});
